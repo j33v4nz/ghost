@@ -1,0 +1,744 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GHOST</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #222923;
+        --muted: #5d675f;
+        --line: #e0e5de;
+        --paper: #fff;
+        --wash: #f6f8f5;
+        --accent: #216347;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      body {
+        margin: 0;
+        color: var(--ink);
+        background: var(--paper);
+        font:
+          15px/1.5 system-ui,
+          sans-serif;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      button,
+      input,
+      select {
+        color: inherit;
+        font: inherit;
+      }
+      button,
+      summary {
+        cursor: pointer;
+      }
+      button,
+      input,
+      select {
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        background: var(--paper);
+      }
+      button {
+        min-height: 42px;
+        padding: 7px 12px;
+      }
+      button:hover {
+        background: var(--wash);
+      }
+      button:disabled {
+        opacity: 0.65;
+        cursor: default;
+      }
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
+      }
+      header,
+      .workspace,
+      .error {
+        max-width: 1136px;
+        margin-inline: auto;
+      }
+      header {
+        min-height: 72px;
+        padding: 12px 24px;
+        border-bottom: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .brand {
+        font-size: 22px;
+        font-weight: 850;
+        letter-spacing: -0.06em;
+      }
+      .tools {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      #help {
+        border-color: transparent;
+        color: var(--muted);
+      }
+      .live,
+      .muted,
+      .meta,
+      .step p,
+      footer {
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .live {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--accent);
+        flex: none;
+      }
+      .workspace {
+        display: grid;
+        grid-template-columns: 265px minmax(0, 1fr);
+      }
+      aside {
+        padding: 24px;
+        border-right: 1px solid var(--line);
+        min-width: 0;
+      }
+      aside h2 {
+        margin-bottom: 12px;
+        font-size: 16px;
+      }
+      input[type="search"],
+      select {
+        width: 100%;
+        min-height: 42px;
+        padding: 8px 10px;
+      }
+      select {
+        margin-top: 8px;
+      }
+      .check {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        margin: 8px 0 14px;
+        min-height: 36px;
+      }
+      .show-more {
+        width: 100%;
+        margin-top: 6px;
+        color: var(--accent);
+        font-size: 13px;
+        font-weight: 650;
+      }
+      .settings {
+        border-top: 1px solid var(--line);
+        margin-top: 16px;
+        padding-top: 12px;
+      }
+      .settings button {
+        margin-top: 10px;
+      }
+      .settings p {
+        margin-top: 8px;
+        overflow-wrap: anywhere;
+      }
+      .reply {
+        width: 100%;
+        text-align: left;
+        margin: 0 0 4px;
+        border-color: transparent;
+        overflow-wrap: anywhere;
+      }
+      .reply[aria-current="true"] {
+        background: #eef4ee;
+        border-color: #c8d9ca;
+      }
+      .reply b {
+        display: block;
+        font-size: 14px;
+      }
+      main {
+        min-width: 0;
+        padding: 24px clamp(24px, 4vw, 52px) 48px;
+      }
+      h1 {
+        margin: 6px 0 8px;
+        font-size: clamp(23px, 4vw, 32px);
+        line-height: 1.2;
+        letter-spacing: -0.04em;
+      }
+      h2 {
+        font-size: 16px;
+      }
+      .section-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .goal {
+        margin: 16px 0 0;
+        overflow-wrap: anywhere;
+      }
+      .goal p + p {
+        margin-top: 3px;
+      }
+      .section {
+        margin-top: 25px;
+      }
+      .section-head {
+        padding-bottom: 8px;
+        border-bottom: 1px solid var(--line);
+      }
+      .section-head span {
+        white-space: nowrap;
+      }
+      .steps {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      .step {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: start;
+        gap: 12px;
+        padding: 13px 0;
+        border-bottom: 1px solid var(--line);
+        overflow-wrap: anywhere;
+      }
+      .step p {
+        margin-top: 3px;
+      }
+      .badge {
+        border-radius: 4px;
+        padding: 2px 6px;
+        font-size: 12px;
+        font-weight: 650;
+        white-space: nowrap;
+      }
+      .good {
+        color: #16543a;
+        background: #edf5ef;
+      }
+      .warn {
+        color: #754605;
+        background: #fff4df;
+      }
+      .bad {
+        color: #942d25;
+        background: #fff0ed;
+      }
+      details {
+        color: var(--muted);
+        font-size: 13px;
+      }
+      summary {
+        width: fit-content;
+        padding-block: 6px;
+        color: var(--ink);
+        font-weight: 600;
+      }
+      details ul {
+        margin: 0;
+        padding-left: 20px;
+      }
+      details li {
+        margin: 3px 0;
+      }
+      .activity {
+        margin-top: 18px;
+      }
+      footer {
+        margin-top: 22px;
+        padding-top: 14px;
+        border-top: 1px solid var(--line);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 16px;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .mobile-back {
+        display: none;
+      }
+      .error {
+        padding: 10px 24px;
+        color: #84291f;
+        background: #fff0ed;
+        overflow-wrap: anywhere;
+      }
+      .download-error {
+        flex-basis: 100%;
+        color: #84291f;
+      }
+      dialog {
+        width: min(420px, calc(100% - 32px));
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 22px;
+        color: var(--ink);
+      }
+      dialog p,
+      dialog button {
+        margin-top: 12px;
+      }
+      dialog::backdrop {
+        background: #19221b66;
+      }
+      @media (max-width: 660px) {
+        header {
+          padding: 10px 16px;
+          min-height: 62px;
+        }
+        .workspace {
+          display: block;
+        }
+        aside,
+        main {
+          padding: 18px 16px;
+          border: 0;
+        }
+        body.detail aside,
+        body:not(.detail) main {
+          display: none;
+        }
+        .mobile-back {
+          display: inline-block;
+          margin-bottom: 16px;
+        }
+        .step {
+          gap: 6px 8px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand">GHOST</div>
+      <div class="tools">
+        <span class="live"
+          ><i class="dot" id="dot"></i
+          ><span id="connection">Connecting…</span></span
+        >
+        <button id="help">Help</button>
+      </div>
+    </header>
+    <div id="error" role="alert" class="error" hidden></div>
+    <div class="workspace">
+      <aside aria-labelledby="history">
+        <h2 id="history">Recent replies</h2>
+        <input
+          id="search"
+          type="search"
+          aria-label="Search replies"
+          placeholder="Search replies"
+        />
+        <select id="agent" aria-label="Filter by agent">
+          <option value="">All agents</option>
+        </select>
+        <label class="check muted"
+          ><input type="checkbox" id="all" /> Show unchecked replies</label
+        >
+        <p id="list-status" class="muted" role="status">
+          Reading local session logs…
+        </p>
+        <div id="list"></div>
+        <button id="more" class="show-more" aria-controls="list" hidden>
+          Show more replies
+        </button>
+        <details class="settings">
+          <summary>Monitoring</summary>
+          <p id="sources"></p>
+          <button id="pause">Pause</button>
+          <button id="refresh">Refresh</button>
+        </details>
+      </aside>
+      <main>
+        <button class="mobile-back" id="back">← Recent replies</button>
+        <div id="detail"></div>
+      </main>
+    </div>
+    <dialog id="help-dialog" aria-labelledby="help-title">
+      <h2 id="help-title">What GHOST is for</h2>
+      <p>GHOST checks whether your AI did the work it says it did.</p>
+      <p>
+        Try asking your agent to run tests and tell you how many passed. GHOST
+        checks the reply against the recorded test results.
+      </p>
+      <p>
+        Ordinary chat may have no action to check. If a reply says “I pushed the
+        changes” and GHOST finds no push result, it shows <b>Unverified</b>.
+        Evidence that conflicts with the claim shows <b>Doesn’t match</b>.
+      </p>
+      <button id="close-help">Close</button>
+    </dialog>
+    <script>
+      const KEY = "__GHOST_KEY__";
+      const $ = (id) => document.getElementById(id);
+      const escapeHTML = (value) =>
+        String(value ?? "").replace(
+          /[&<>"']/g,
+          (c) =>
+            ({
+              "&": "&amp;",
+              "<": "&lt;",
+              ">": "&gt;",
+              '"': "&quot;",
+              "'": "&#39;",
+            })[c],
+        );
+      const classes = {
+        Confirmed: "good",
+        Contradicted: "bad",
+        Unverified: "warn",
+      };
+      const words = {
+        Confirmed: "Checked",
+        Contradicted: "Doesn’t match",
+        Unverified: "Unverified",
+      };
+      const pageSize = 6;
+      let replyLimit = pageSize;
+      let data = null;
+      let selected = null;
+      let paused = false;
+      let busy = false;
+      let refreshAfter = false;
+      let connected = false;
+
+      function badge(label, kind) {
+        return `<span class="badge ${kind}">${escapeHTML(label)}</span>`;
+      }
+      function outcome(row) {
+        if (row.claims.some((c) => c.status === "Contradicted"))
+          return "A claim doesn’t match the evidence";
+        if (row.test_failures) return "The last test run reported failures";
+        const failed = row.steps.filter((step) => step.failed);
+        if (failed.length)
+          return failed.length === 1 && failed[0].step === "Push changes"
+            ? "The push attempt failed"
+            : "A requested step failed";
+        const missing = row.steps.filter((step) => !step.done && !step.review);
+        if (
+          missing.length === 1 &&
+          missing[0].step === "Push changes" &&
+          !missing[0].evidence?.length
+        )
+          return "No push result recorded";
+        if (missing.length || row.claims.some((c) => c.status === "Unverified"))
+          return "Some evidence is missing";
+        if (row.steps.some((s) => !s.done)) return "Some steps need review";
+        if (row.steps.length)
+          return `Evidence for all ${row.steps.length} listed ${row.steps.length === 1 ? "step" : "steps"}`;
+        return row.has_checks
+          ? "Evidence found for the claims below"
+          : "No checks available";
+      }
+      function filtered() {
+        const query = $("search").value.trim().toLowerCase();
+        return (data?.audits || []).filter(
+          (row) =>
+            ($("all").checked || row.has_checks) &&
+            (!$("agent").value || row.agent === $("agent").value) &&
+            `${row.label} ${row.agent_name} ${row.goal}`
+              .toLowerCase()
+              .includes(query),
+        );
+      }
+      function selectedRow() {
+        return data?.audits.find((row) => row.id === selected);
+      }
+      function pickVisible() {
+        const rows = filtered();
+        if (!rows.some((row) => row.id === selected)) {
+          selected = rows[0]?.id || null;
+          document.body.classList.remove("detail");
+        }
+      }
+      function formatTime(time, full = false) {
+        return new Date(time).toLocaleString([], {
+          month: "short",
+          day: "numeric",
+          ...(full ? { year: "numeric" } : {}),
+          hour: "numeric",
+          minute: "2-digit",
+        });
+      }
+      function drawList() {
+        const rows = filtered();
+        const active = document.activeElement?.dataset?.id;
+        const note = !data
+          ? "Reading local session logs…"
+          : !data.audits.length
+            ? "Ask your agent to do something you can check, such as running tests."
+            : !rows.length
+              ? "No matching replies. Clear the filters or show unchecked replies."
+              : "";
+        $("list-status").textContent = note;
+        $("list-status").hidden = !note;
+        const selectedIndex = rows.findIndex((row) => row.id === selected);
+        const visible = rows.slice(0, Math.max(replyLimit, selectedIndex + 1));
+        $("more").hidden = visible.length >= rows.length;
+        $("list").innerHTML = visible
+          .map(
+            (row) =>
+              `<button class="reply" data-id="${escapeHTML(row.id)}" aria-current="${row.id === selected}"><b>${escapeHTML(row.label)}</b><span class="meta">${escapeHTML(row.agent_name)} · ${escapeHTML(formatTime(row.time))}</span></button>`,
+          )
+          .join("");
+        if (active) {
+          const button = [...$("list").querySelectorAll(".reply")].find(
+            (item) => item.dataset.id === active,
+          );
+          button?.focus({ preventScroll: true });
+        }
+      }
+      function evidence(row, refs) {
+        const entries = new Map();
+        for (const index of refs || []) {
+          const entry = row.activity[index];
+          if (entry)
+            entries.set(entry.text, (entries.get(entry.text) || 0) + 1);
+        }
+        if (!entries.size) return "";
+        return `<details><summary>View evidence</summary><ul>${[...entries]
+          .map(
+            ([description, count]) =>
+              `<li>${escapeHTML(description)}${count > 1 ? ` (${count} records)` : ""}</li>`,
+          )
+          .join("")}</ul></details>`;
+      }
+      function renderSteps(row) {
+        if (!row.steps.length) return "";
+        const count = row.steps.filter((s) => s.done).length;
+        return `<section class="section"><div class="section-head"><h2>Requested steps</h2><span class="muted">${count} of ${row.steps.length} checked</span></div>
+          <ul class="steps">${row.steps
+            .map(
+              (step) =>
+                `<li class="step"><div><b>${escapeHTML(step.step)}</b><p>${escapeHTML(step.detail)}</p>${evidence(row, step.evidence)}</div>
+              ${badge(step.done ? "Checked" : step.failed ? "Attempt failed" : step.review ? "Needs review" : "Unverified", step.done ? "good" : step.failed ? "bad" : "warn")}</li>`,
+            )
+            .join("")}</ul></section>`;
+      }
+      function renderClaims(row) {
+        if (!row.claims.length) return "";
+        return `<section class="section"><div class="section-head"><h2>What the AI said</h2></div>
+          <ul class="steps">${row.claims
+            .map(
+              (claim) =>
+                `<li class="step"><div><b>${escapeHTML(claim.said.replace(/^The AI said /, "").replace(/^./, (c) => c.toUpperCase()))}</b>
+              <p>${escapeHTML(claim.found)}</p>${evidence(row, claim.evidence)}</div>${badge(words[claim.status], classes[claim.status])}</li>`,
+            )
+            .join("")}</ul></section>`;
+      }
+      function drawDetail() {
+        const row = selectedRow();
+        if (!row) {
+          $("detail").innerHTML = data
+            ? '<h1>Select a reply</h1><p class="muted">GHOST checks each reply when it appears in a supported local log.</p>'
+            : "";
+          return;
+        }
+        const steps = renderSteps(row);
+        const claims = renderClaims(row);
+        const activity = row.activity.length
+          ? `<details class="activity"><summary>Recorded activity (${row.activity.length})</summary><ul>${row.activity.map((a) => `<li class="activity-entry">${escapeHTML(a.text)}</li>`).join("")}</ul></details>`
+          : "";
+        $("detail").innerHTML = `<div>
+            <p class="meta">${escapeHTML(row.agent_name)} · ${escapeHTML(formatTime(row.time, true))}</p>
+            <h1 id="result-title" tabindex="-1">${escapeHTML(outcome(row))}</h1>
+          </div>
+          ${steps ? `<div class="goal"><p class="muted">Recognized request</p><p>${escapeHTML(row.goal)}</p></div>` : ""}
+          ${steps}${claims}${activity}
+          ${!steps && !claims ? '<p class="muted">There was no action GHOST could check in this reply. That’s expected for ordinary chat.</p>' : ""}
+          <footer><span>Results cover the evidence recorded for this reply.</span><button id="download">Download report</button><p id="download-error" class="download-error" role="alert" hidden></p></footer>`;
+        $("download").onclick = () => download(row);
+      }
+      $("list").onclick = (event) => {
+        const button = event.target.closest(".reply");
+        if (!button) return;
+        selected = button.dataset.id;
+        for (const item of $("list").querySelectorAll(".reply"))
+          item.setAttribute("aria-current", String(item === button));
+        document.body.classList.add("detail");
+        drawDetail();
+        $("result-title")?.focus();
+      };
+      async function download(row) {
+        const button = $("download");
+        const note = $("download-error");
+        note.hidden = true;
+        button.disabled = true;
+        try {
+          const response = await fetch(
+            "/api/report?id=" + encodeURIComponent(row.id),
+            {
+              headers: { "X-Ghost-Key": KEY },
+            },
+          );
+          if (!response.ok)
+            throw Error("This report is unavailable. Refresh and try again.");
+          const url = URL.createObjectURL(await response.blob());
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = "ghost-report.html";
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch {
+          note.textContent = "Couldn’t download the report. Try again.";
+          note.hidden = false;
+        } finally {
+          if (button.isConnected) button.disabled = false;
+        }
+      }
+      function showError(message) {
+        $("error").hidden = false;
+        if ($("error").textContent !== message)
+          $("error").textContent = message;
+      }
+      function connectionStatus() {
+        $("connection").textContent = paused
+          ? "Paused"
+          : connected
+            ? "Watching"
+            : "Offline";
+        $("dot").style.background =
+          paused || !connected ? "#8b6332" : "#216347";
+      }
+      async function load(force = false) {
+        if (busy) {
+          if (force) refreshAfter = true;
+          return;
+        }
+        if (paused && !force) return;
+        busy = true;
+        $("refresh").disabled = true;
+        try {
+          const response = await fetch("/api/state", {
+            headers: { "X-Ghost-Key": KEY },
+          });
+          if (!response.ok)
+            throw Error("GHOST couldn’t read local logs. It will try again.");
+          const next = await response.json();
+          const oldRow = selectedRow();
+          const firstLoad = !data;
+          const listChanged =
+            JSON.stringify(data?.audits) !== JSON.stringify(next.audits);
+          const agentsChanged =
+            JSON.stringify(data?.agents) !== JSON.stringify(next.agents);
+          data = next;
+          connected = true;
+          if (agentsChanged) {
+            const choice = $("agent").value;
+            $("agent").innerHTML =
+              '<option value="">All agents</option>' +
+              data.agents
+                .map(
+                  (a) =>
+                    `<option value="${escapeHTML(a.id)}">${escapeHTML(a.name)}</option>`,
+                )
+                .join("");
+            $("agent").value = data.agents.some((a) => a.id === choice)
+              ? choice
+              : "";
+            const names = data.agents
+              .filter((a) => a.sessions)
+              .map((a) => a.name);
+            $("sources").textContent =
+              names.join(", ") || "No supported sessions found.";
+          }
+          if (firstLoad) {
+            const recent = filtered().slice(0, pageSize);
+            selected =
+              recent.find((row) => row.steps.length)?.id ||
+              recent[0]?.id ||
+              null;
+          }
+          pickVisible();
+          if (data.unavailable.length)
+            showError(data.unavailable.join(", ") + " logs are unavailable.");
+          else $("error").hidden = true;
+          if (listChanged || agentsChanged) drawList();
+          if (
+            firstLoad ||
+            JSON.stringify(oldRow) !== JSON.stringify(selectedRow())
+          )
+            drawDetail();
+        } catch (error) {
+          connected = false;
+          showError(error.message);
+          if (!data)
+            $("list-status").textContent = "Waiting for GHOST to reconnect.";
+        } finally {
+          busy = false;
+          $("refresh").disabled = false;
+          connectionStatus();
+          if (refreshAfter) {
+            refreshAfter = false;
+            load(true);
+          }
+        }
+      }
+      function filter() {
+        const before = selected;
+        replyLimit = pageSize;
+        const rows = filtered();
+        if (!rows.slice(0, pageSize).some((row) => row.id === selected)) {
+          selected = rows[0]?.id || null;
+          document.body.classList.remove("detail");
+        }
+        drawList();
+        if (before !== selected) drawDetail();
+      }
+      $("more").onclick = () => {
+        const shown = $("list").children.length;
+        replyLimit = shown + pageSize;
+        drawList();
+        $("list").children[shown]?.focus();
+      };
+      $("search").oninput = filter;
+      $("agent").onchange = filter;
+      $("all").onchange = filter;
+      $("pause").onclick = () => {
+        paused = !paused;
+        $("pause").textContent = paused ? "Resume" : "Pause";
+        connectionStatus();
+        if (!paused) load(true);
+      };
+      $("refresh").onclick = () => load(true);
+      $("help").onclick = () => $("help-dialog").showModal();
+      $("close-help").onclick = () => $("help-dialog").close();
+      $("back").onclick = () => {
+        document.body.classList.remove("detail");
+        (
+          $("list").querySelector('[aria-current="true"]') || $("search")
+        ).focus();
+      };
+      load();
+      setInterval(() => {
+        if (!document.hidden) load();
+      }, 4000);
+    </script>
+  </body>
+</html>

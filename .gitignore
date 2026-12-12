@@ -1,0 +1,14 @@
+# Track the local auditor, dashboard, tests and release checks.
+/*
+!/.gitignore
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/cli.yml
+!/ghost
+!/LICENSE
+!/README.md
+!/pyproject.toml
+!/test_terminal.py
+!/ghost_web.html

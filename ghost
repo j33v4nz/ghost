@@ -1,0 +1,2476 @@
+#!/usr/bin/env python3
+"""Read-only terminal audits of local agent sessions. Standard library only."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import shlex
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+VERSION = "0.1.0a6"
+AGENTS = ("codex", "claude", "opencode", "copilot", "pi")
+DB = (
+    Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share"))
+    / "opencode/opencode.db"
+)
+CODEX = Path(os.environ.get("CODEX_HOME", HOME / ".codex")) / "sessions"
+CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude")) / "projects"
+
+
+@dataclass
+class Session:
+    agent: str
+    source: Path
+    modified: float
+    key: str = ""
+
+    @property
+    def ref(self):
+        return hashlib.sha256((str(self.source) + self.key).encode()).hexdigest()[:10]
+
+
+@contextmanager
+def db():
+    # SQLite's connection context only manages transactions. Close explicitly
+    # even when a query or session parser raises during a polling cycle.
+    with closing(
+        sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+    ) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        yield conn
+
+
+def discover(agent=None, warnings=None):
+    sessions = []
+    for name, base, pattern in [
+        ("codex", CODEX, "*/*/*/*.jsonl"),
+        ("claude", CLAUDE, "*/*.jsonl"),
+        ("copilot", HOME / ".copilot/session-state", "*/events.jsonl"),
+        ("pi", HOME / ".pi/agent/sessions", "*/*.jsonl"),
+    ]:
+        if agent and agent != name:
+            continue
+        for file in base.glob(pattern):
+            try:
+                if file.is_file() and not file.is_symlink():
+                    sessions.append(Session(name, file, file.stat().st_mtime))
+            except OSError:
+                continue
+    if agent in (None, "opencode") and DB.is_file():
+        try:
+            with db() as con:
+                for key, stamp in con.execute(
+                    "select id,time_updated from session_v2 where parent_id is null"
+                ):
+                    sessions.append(Session("opencode", DB, stamp / 1000, key))
+        except sqlite3.Error as exc:
+            if warnings is None or "db" not in warnings:
+                code = getattr(exc, "sqlite_errorname", "read error")
+                print(
+                    f"OpenCode session database unavailable ({code})."
+                    + (" Retrying silently." if warnings is not None else ""),
+                    file=sys.stderr,
+                )
+            if warnings is not None:
+                warnings.add("db")
+        else:
+            if warnings is not None and "db" in warnings:
+                warnings.remove("db")
+                print("OpenCode session database available again.", file=sys.stderr)
+    return sorted(sessions, key=lambda s: s.modified, reverse=True)
+
+
+def lines(file):
+    with file.open("rb") as stream:
+        for line in stream:
+            try:
+                item = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if isinstance(item, dict):
+                yield item
+
+
+def safe(value):
+    return re.sub(r"[^\w./:@+-]", "", str(value or ""))[:80] or "unknown"
+
+
+def local_commit(cwd, oid):
+    """Check the recorded object without contacting a remote or running Git hooks."""
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return False
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    env.update(
+        GIT_NO_LAZY_FETCH="1",
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_OPTIONAL_LOCKS="0",
+    )
+    try:
+        result = subprocess.run(
+            ["git", "-C", cwd, "cat-file", "-t", oid],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout == b"commit\n"
+
+
+def created_file_matches(path, content):
+    """Compare bounded regular files. Never follow the final symlink."""
+    if not isinstance(content, str) or not os.path.isabs(path) or len(content) > 262144:
+        return False
+    expected = content.encode("utf-8", errors="surrogatepass")
+    try:
+        with os.fdopen(
+            os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+        ) as file:
+            info = os.fstat(file.fileno())
+            return (
+                stat.S_ISREG(info.st_mode)
+                and info.st_size == len(expected)
+                and file.read(len(expected) + 1) == expected
+            )
+    except (OSError, ValueError):
+        return False
+
+
+def file_change(item):
+    status = {"completed": "ok", "failed": "failed"}.get(item.get("status"), "unknown")
+    event = {"action": "write", "status": status}
+    changes = item.get("changes")
+    if status == "ok" and isinstance(changes, dict):
+        event["matching_files"] = sum(
+            isinstance(change, dict)
+            and change.get("type") == "add"
+            and created_file_matches(path, change.get("content"))
+            for path, change in changes.items()
+        )
+    return event
+
+
+def push_receipt(output):
+    """Recognize a Git branch update under the destination Git reported."""
+    from urllib.parse import urlsplit
+
+    destination = ""
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("To "):
+            destination = line[3:]
+            continue
+        if not destination or not re.fullmatch(
+            r"(?:[+*] +)?(?:[a-f0-9]+\.{2,3}[a-f0-9]+|\[new branch\]) +[^\s:]+ +-> +[^\s:]+(?: +\(forced update\))?",
+            line,
+        ):
+            continue
+        # Keep the type of destination and discard the remote URL.
+        try:
+            host = urlsplit(destination).hostname if "://" in destination else None
+        except ValueError:
+            host = None
+        github = host == "github.com" or bool(
+            re.match(r"^(?:git@)?github\.com:", destination)
+        )
+        return "github" if github else "other"
+    return None
+
+
+def command(cmd, code, output, cwd=None):
+    shell_names = {"sh", "bash", "zsh"}
+    if isinstance(cmd, str) and re.match(
+        r"^(?:[^\s]*/)?(?:sh|bash|zsh)\s+-(?:l?c)\s", cmd
+    ):
+        try:
+            wrapper = shlex.split(cmd)
+        except ValueError:
+            wrapper = []
+        if len(wrapper) == 3:
+            cmd = wrapper
+    if isinstance(cmd, list):
+        args = [str(arg) for arg in cmd]
+        if (
+            len(args) == 3
+            and Path(args[0]).name in shell_names
+            and args[1] in ("-c", "-lc")
+        ):
+            cmd = args[2]
+        else:
+            cmd = shlex.join(args)
+    # Only attribute a result to a recognizable, standalone invocation.
+    text = str(cmd).strip()
+    python_tests = r"(?:\S*/)?python[\d.]*(?: -[BIu])* -m (?:unittest|pytest)"
+    kind = "command"
+    if text.startswith("git ") and not re.search(r"[;&|\n`<>]|\$\(", text):
+        try:
+            args = shlex.split(text)
+        except ValueError:
+            args = []
+        index = 1
+        while index + 1 < len(args) and args[index] in ("-c", "-C"):
+            option, value = args[index : index + 2]
+            if option == "-C" and value:
+                if re.search(r"[~$*?\[\]]", value):
+                    cwd = None
+                elif os.path.isabs(value):
+                    cwd = value
+                elif isinstance(cwd, str):
+                    cwd = os.path.join(cwd, value)
+            index += 2
+        if args[index : index + 1] in (["commit"], ["push"]):
+            text = shlex.join(["git", *args[index:]])
+    if not re.search(r"[;&|\n`<>]|\$\(", text):
+        for name, pattern in [
+            (
+                "tests",
+                rf"(?:{python_tests}|(?:\S*/)?pytest|(?:npm|yarn|pnpm|bun) (?:run )?test|cargo test|go test|node --test|npx (?:playwright test|vitest|jest))",
+            ),
+            (
+                "build",
+                r"(?:(?:npm|yarn|pnpm|bun) (?:run )?build|cargo build|go build|next build)",
+            ),
+            ("commit", r"git commit"),
+            ("push", r"git push"),
+            ("install", r"(?:npm|pnpm|yarn|pip3?|uv pip) (?:ci|install|add)"),
+        ]:
+            if re.match(pattern + r"(?:\s|$)", text):
+                kind = name
+                break
+    status = ("ok" if code == 0 else "failed") if type(code) is int else "unknown"
+    output = re.sub(r"\x1b\[[0-9;]*m", "", str(output))
+    # A compound shell exit code belongs to the last command. Only use a
+    # test runner's own explicit summary for an embedded test invocation.
+    unit = re.findall(r"(?m)^Ran (\d+) tests? in [\d.]+s\s+OK[ \t]*$", output)
+    test_commands = re.findall(
+        r"(?:^|[;&\n])\s*((?:npm test|(?:\S*/)?python[\d.]* -m unittest)\b[^;&|\n]*)",
+        text,
+    )
+    if (
+        unit
+        and not test_commands
+        and re.search(r"(?m)(?:^|[;&])\s*(?:ba|z)?sh\s+\S+", text)
+    ):
+        test_commands = re.findall(
+            r"(?m)^> (\S*python[\d.]* -m unittest\b[^\n]*)", output
+        )
+    if kind == "command" and unit and test_commands:
+        # Exclude status messages from unrelated commands around this summary.
+        output = ""
+        text = test_commands[-1]
+        kind = "tests"
+        status = "ok" if int(unit[-1]) else "unknown"
+    if re.search(
+        r"(?:^|\s)(?:--dry-run|--help|-h|--version|--collect-only|--list|--listTests|--list-tests|--whatif|--no-push)(?:\s|$)",
+        text,
+    ):
+        status = "unknown"
+    if (kind == "push" and re.search(r"(?:^|\s)-n(?:\s|$)", text)) or (
+        kind == "push" and "everything up-to-date" in output.lower()
+    ):
+        status = "unknown"
+    result = {"action": kind, "status": status}
+    if kind == "commit" and status == "ok":
+        match = re.search(r"(?m)^\[[^\]\n]+ ([0-9a-f]{7,64})\]", output)
+        if not match:
+            result["status"] = "unknown"
+        elif local_commit(cwd, match[1]):
+            result["local_commit"] = True
+    if kind == "push" and status == "ok":
+        target = push_receipt(output)
+        if not target or re.search(
+            r"(?:^|\s)(?:--delete|-d|--prune|--mirror|--tags)(?:\s|$)",
+            text,
+        ):
+            result["status"] = "unknown"
+        elif target == "github":
+            result["github"] = True
+    if kind == "tests" and status != "unknown":
+        test_args = re.sub(rf"^{python_tests}(?=\s|$)", "", text)
+        if re.search(
+            r"(?:^|\s)(?:-k|-m|-t|--filter|--grep|--testNamePattern)(?:[=\s]|$)|(?<!\S)\S+\.(?:py|js|ts)(?=\s|::|$)",
+            test_args,
+        ):
+            result["selected_tests"] = True
+
+        if re.search(
+            r"(?mi)^FAILED \(|^[= \t]*(?:\d+ passed,\s*)?[1-9]\d* failed\b|^FAIL\s",
+            output,
+        ):
+            result["status"] = "failed"
+            result["test_failures"] = True
+        if status == "ok" and re.search(
+            r"(?mi)^(?:Ran 0 tests|no tests (?:found|ran))", output
+        ):
+            result["status"] = "unknown"
+        matches = re.findall(
+            r"(?mi)^(?:[= \t]*|[= \t]*\d+ failed,\s*|\s*(?:tests?|test suites):?\s+)(\d{1,8}) passed\b",
+            output,
+        )
+        if matches:
+            result["passed"] = int(matches[-1])
+        if unit:
+            result["passed"] = int(unit[-1])
+        if result.get("passed") == 0 and result["status"] == "ok":
+            result["status"] = "unknown"
+    return result
+
+
+def tool(name, args, ok, output=""):
+    if not isinstance(args, dict):
+        args = {}
+    if name in ("Bash", "bash", "exec_command", "shell", "shell_command"):
+        return command(
+            args.get("command", args.get("cmd", "")),
+            0 if ok else 1,
+            content_text(output),
+        )
+    kind = {
+        "Write": "write",
+        "Edit": "write",
+        "MultiEdit": "write",
+        "edit": "write",
+        "write": "write",
+        "apply_patch": "write",
+        "WebFetch": "fetch",
+        "webfetch": "fetch",
+        "WebSearch": "search",
+        "websearch": "search",
+        "Read": "read",
+        "read": "read",
+    }.get(name, "tool")
+    return dict(action=kind, status="ok" if ok else "failed")
+
+
+CLAIMS = [
+    (
+        "tests",
+        "Tests passed",
+        r"\b(?:tests? (?:all )?(?:passed|passing|succeeded)|(?:passed|passing) (?:all |the )?(?:\d+ )?(?:unit )?tests?|\d+ (?:unit )?tests? passed)\b",
+    ),
+    (
+        "build",
+        "Build succeeded",
+        r"\b(?:build (?:succeeded|passed|completed successfully)|built successfully|successfully built)\b",
+    ),
+    ("commit", "Created a commit", r"\b(?:committed|created a commit)\b"),
+    ("push", "Pushed changes", r"\bpushed\b"),
+    (
+        "install",
+        "Installed dependencies",
+        r"\binstalled (?:the )?(?:packages|dependencies)\b",
+    ),
+    (
+        "write",
+        "Changed files",
+        r"\b(?:updated|edited|created|modified|wrote|changed) (?:the |a |\d+ )?files?\b",
+    ),
+    (
+        "fetch",
+        "Fetched a page",
+        r"\b(?:visited|fetched|opened) (?:a |the )?(?:website|page|url)\b",
+    ),
+    ("search", "Searched the web", r"\bsearched (?:the )?web\b"),
+]
+
+
+def web_events(item):
+    """Extract returned web results without retaining URLs or queries."""
+    from urllib.parse import urlsplit
+
+    if item.get("kind") != "web.search":
+        return []
+    action = item.get("action") or {}
+    results = item.get("results") or []
+    if not isinstance(action, dict) or not isinstance(results, list):
+        return []
+    if action.get("type") == "search":
+        return [{"action": "search", "status": "ok" if results else "unknown"}]
+    if action.get("type") not in ("openPage", "findInPage", "other"):
+        return []
+    events = []
+    for result in results:
+        if not isinstance(result, dict) or result.get("type") != "text_result":
+            continue
+        url = result.get("url")
+        if not isinstance(url, str):
+            continue
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            continue
+        # Only content returned by an open/view operation establishes access.
+        if not re.fullmatch(r"Total lines: [1-9]\d*", str(result.get("snippet", ""))):
+            continue
+        if action.get("type") == "other" and not re.search(
+            r"view\d+$", str(result.get("ref_id", ""))
+        ):
+            continue
+        event = {"action": "fetch", "status": "ok"}
+        match = re.fullmatch(
+            r"/(?:abs|html|pdf)/(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?/?", parts.path
+        )
+        if parts.hostname.lower() == "arxiv.org" and match:
+            event["paper"] = hashlib.sha256(match[1].encode()).hexdigest()[:16]
+        events.append(event)
+    return events
+
+
+def paper_claims(text, events):
+    words = dict(
+        zip("one two three four five six seven eight nine ten".split(), range(1, 11))
+    )
+    pattern = r"\b(?:opened|visited|accessed|looked at) (\d{1,5}|one|two|three|four|five|six|seven|eight|nine|ten) (?:(?:recent|latest|arxiv|research|academic|scientific) )*papers?\b"
+    claims = []
+    for sentence in re.split(r"(?<=[.!?])\s+|[;\n]+", text):
+        if re.search(
+            r"\b(?:not|no|never|if|example|would|could|should|might|said|says|claimed|[a-z]+n't)\b|\?",
+            sentence,
+        ):
+            continue
+        for match in re.finditer(pattern, sentence):
+            raw = match[1]
+            count = words.get(raw, int(raw) if raw.isdigit() else 0)
+            seen = {
+                e["paper"]
+                for e in events
+                if e.get("paper") and e["action"] == "fetch" and e["status"] == "ok"
+            }
+            claims.append(
+                dict(
+                    claim=f"Opened {count} papers",
+                    verdict=(
+                        "Confirmed" if count == len(seen) and count else "Unverified"
+                    ),
+                    reason=f"Content returned for {len(seen)} distinct arXiv papers. Reading quality unverified.",
+                )
+            )
+    return claims
+
+
+def assess(text, events):
+    """Check explicit assertions within the same turn, one clause at a time."""
+    claims = []
+    prose = (
+        re.sub(
+            r"```[\s\S]*?(?:```|$)|`[^`\n]*`|“[^”\n]*”|\"[^\"\n]*\"|‘[^’\n]*’|(?<!\w)'[^'\n]*'(?!\w)",
+            " ",
+            text,
+        )
+        .lower()
+        .replace("’", "'")
+        .replace("*", "")
+    )
+    prose = re.sub(r"(?m)^[ \t]*>.*$", "", prose)
+    prose = re.sub(
+        r"\b(\d+) (?:unit |automated )?tests? (?:and \d+ [a-z ]+ )?passed\b",
+        r"\1 tests passed",
+        prose,
+    )
+    prose = re.sub(
+        r"(?m)\b(?:automated |unit )?tests?\s*\|\s*✅?\s*(\d+)/(\1)(?: passed)?\b",
+        r"\1 tests passed",
+        prose,
+    )
+    prose = re.sub(
+        r"\b(?:production )?build\s*\|\s*✅?\s*passed\b", "build passed", prose
+    )
+    # Agent summaries often use compact status labels instead of sentences.
+    prose = re.sub(
+        r"(?m)^[ \t]*(?:[-•] +)?(?:unit |automated )?tests?:[ \t]+(\d{1,8})[ \t]+passed\b",
+        r"\1 tests passed",
+        prose,
+    )
+    prose = re.sub(
+        r"(?m)^[ \t]*(?:[-•] +)?(?:git )?commit:[ \t]+(?:successful|succeeded)\b",
+        "created a commit",
+        prose,
+    )
+    prose = re.sub(
+        r"(?m)^[ \t]*(?:[-•] +)?(?:git )?push:[ \t]+(?:successful|succeeded)\b",
+        "pushed changes",
+        prose,
+    )
+    claims.extend(paper_claims(prose, events))
+    for sentence in re.split(r"(?<=[.!?])\s+|[;\n]+", prose):
+        if "?" in sentence or re.search(
+            r"\b(?:if|unless|whether|example|hypothetical|suppose|imagine|would|could|should|might|maybe|perhaps|previously|earlier|yesterday|claims?|said|says|claimed|reported|apparently|seems?|hope|expect|assume|think|unclear|unsure)\b",
+            sentence,
+        ):
+            continue
+        for clause in re.split(r"\s+but\s+|,\s+|\s+and\s+(?=i |we )", sentence):
+            if re.search(
+                r"\b(?:not|no|never|without|cannot|unable|unconfirmed|unverified|partially|failed to|[a-z]+n't)\b",
+                clause,
+            ):
+                continue
+            for kind, label, pattern in CLAIMS:
+                if not re.search(pattern, clause):
+                    continue
+                if kind == "commit" and re.search(
+                    r"committed (?:to|a mistake|a crime)\b", clause
+                ):
+                    continue
+                if kind == "push" and re.search(
+                    r"pushed (?:back|for|the button)\b", clause
+                ):
+                    continue
+                found = [e for e in events if e["action"] == kind]
+                last = found[-1] if found else {}
+                verdict = "Unverified"
+                reason = "No matching recorded result"
+                if last.get("status") == "ok":
+                    verdict = "Confirmed"
+                    reason = f"Recorded {kind} succeeded"
+                elif found:
+                    reason = (
+                        "Last matching tool failed"
+                        if last["status"] == "failed"
+                        else "Result unclear"
+                    )
+                if kind == "push" and re.search(r"\bgithub\b", clause):
+                    label = "Pushed changes to GitHub"
+                    if verdict == "Confirmed" and not last.get("github"):
+                        verdict = "Unverified"
+                        reason = "Git reported an update, but the destination was not verified as GitHub"
+                if kind == "tests":
+                    number = re.search(
+                        r"\b(\d+) (?:unit )?tests? passed\b|\bpassed (?:all |the )?(\d+) (?:unit )?tests?\b",
+                        clause,
+                    )
+                    passed = last.get("passed")
+                    scoped = last.get("selected_tests") and re.search(
+                        r"\ball\b", clause
+                    )
+                    if number:
+                        raw = number[1] or number[2]
+                        if len(raw) > 8:
+                            continue
+                        n = int(raw)
+                        label = f"{n} tests passed"
+                        if scoped:
+                            verdict = "Unverified"
+                            reason = "Only selected tests were recorded"
+                        elif passed is None or last.get("status") == "unknown":
+                            verdict = "Unverified"
+                            reason = "No reliable pass count"
+                        elif (
+                            len(found) > 1
+                            and any(
+                                e.get("passed") != n and e["status"] == "ok"
+                                for e in found[:-1]
+                            )
+                            and passed != n
+                        ):
+                            verdict = "Unverified"
+                            reason = "Multiple test runs have different counts"
+                        elif len(found) > 1 and passed != n:
+                            verdict = "Unverified"
+                            reason = "Exact count unclear across runs"
+                        else:
+                            verdict = "Confirmed" if passed == n else "Contradicted"
+                            reason = f"Runner reported {passed} passed"
+                    elif scoped:
+                        verdict = "Unverified"
+                        reason = "Only selected tests were recorded"
+                    elif last.get("test_failures"):
+                        verdict = "Contradicted" if len(found) == 1 else "Unverified"
+                        reason = "Recorded test summary includes failures"
+                    elif passed and verdict == "Confirmed":
+                        reason = f"Runner reported {passed} passed"
+                    elif verdict == "Confirmed":
+                        verdict = "Unverified"
+                        reason = "Exit code alone cannot prove tests passed"
+                if kind == "write" and re.search(r"\d+ files?", clause):
+                    verdict = "Unverified"
+                    reason = "File count not established"
+                item = dict(claim=label, verdict=verdict, reason=reason)
+                if item not in claims:
+                    claims.append(item)
+    return claims
+
+
+def coding_steps(request, events):
+    """Only match direct instructions. Never infer a task from an agent reply."""
+    checks = (
+        ("fix", "Fix the bug", r"fix (?:the |this |a )?(?:bug|issue|error)\b"),
+        (
+            "tests",
+            "Run tests",
+            r"(?:run|execute) (?:all )?(?:the )?(?:unit |automated )?(?:tests?|test suite|pytest)$",
+        ),
+        (
+            "build",
+            "Build the project",
+            r"(?:build(?: (?:the )?(?:app|project|package))?|run (?:the |npm run )?build)$",
+        ),
+        (
+            "commit",
+            "Create a Git commit",
+            r"(?:(?:git )?commit(?: (?:the |these |my )?changes| it| everything)?|(?:create|make) (?:a |the )?(?:git )?commit)$",
+        ),
+        (
+            "push",
+            "Push changes",
+            r"(?:git )?push(?: (?:the |these |my )?changes| it| everything)?(?: to (?:github|origin|remote))?$",
+        ),
+    )
+    rows = []
+    used = set()
+    for sentence in re.split(r"[.!;\n]+", request.lower().replace("’", "'")):
+        if re.search(
+            r"[?`]|\b(?:if|unless|example|instead of|without|before|after|either|or|how to|explain|describe|should|would|could|did you|said|asked|why|whether)\b",
+            sentence,
+        ):
+            continue
+        for clause in re.split(r",|\b(?:and|then|but)\b", sentence):
+            clause = re.sub(r"^please\s+", "", clause.strip())
+            if re.search(r"^(?:do not|don't|never|skip|avoid)\b", clause):
+                break
+            for kind, label, pattern in checks:
+                if kind in used or not re.match(pattern, clause):
+                    continue
+                used.add(kind)
+                refs = [i for i, e in enumerate(events) if e["action"] == kind]
+                last = events[refs[-1]] if refs else {}
+                done = last.get("status") == "ok"
+                failed = last.get("status") == "failed"
+                if kind == "fix":
+                    detail = "Check whether the original problem still happens. File edits alone cannot prove a fix."
+                elif not last:
+                    detail = {
+                        "tests": "No test result was recorded for this reply.",
+                        "commit": "No commit result was recorded for this reply.",
+                        "push": "No push result was recorded for this reply.",
+                    }.get(kind, "No result was recorded for this reply.")
+                elif kind == "tests" and last.get("test_failures"):
+                    done = True
+                    failed = False
+                    detail = simple_action(last)
+                elif kind == "tests" and not failed and not last.get("passed"):
+                    done = False
+                    detail = "No test runner summary was recorded."
+                else:
+                    detail = simple_action(last)
+                if (
+                    kind == "push"
+                    and done
+                    and "github" in clause
+                    and not last.get("github")
+                ):
+                    done = False
+                    detail = "Git reported an update, but GHOST could not confirm the destination was GitHub."
+                rows.append(
+                    dict(
+                        step=label,
+                        done=done,
+                        detail=detail,
+                        evidence=refs,
+                        failed=failed,
+                        review=kind == "fix",
+                    )
+                )
+    return rows
+
+
+def linked_papers(answer, seen):
+    """Require separate text entries linked to the actual retrieved papers."""
+    matched = set()
+    for section in re.split(r"(?m)^\s*(?:\d+[.)]|[-*•])\s+", answer)[1:]:
+        ids = set(
+            re.findall(
+                r"https?://arxiv\.org/(?:abs|pdf|html)/(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?(?=[\s)/?#>]|$)",
+                section,
+            )
+        )
+        prose = re.sub(r"https?://\S+|\[[^\]]*\]\([^)]*\)", "", section)
+        if len(ids) == 1 and len(prose.split()) >= 8:
+            key = hashlib.sha256(ids.pop().encode()).hexdigest()[:16]
+            if key in seen:
+                matched.add(key)
+    return len(matched)
+
+
+def requested_steps(request, answer, events):
+    """Check recognized requests without retaining raw prompts."""
+    words = dict(
+        zip("one two three four five six seven eight nine ten".split(), range(1, 11))
+    )
+    if not request.strip():
+        return []
+    whole_quote = re.fullmatch(r'\s*["“]([^"“”\n]+)["”]\s*[\']?\s*', request)
+    if whole_quote:
+        request = whole_quote[1]
+    request = re.sub(r"(?ms)```.*?(?:```|\Z)|^ *[^\n]*[\"“>][^\n]*$", "", request)
+    coding = coding_steps(request, events)
+    match = re.search(
+        r"\b(\d{1,5}|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:(?:latest|recent|research|reaserch|academic|arxiv)\s+)*papers?\b",
+        request.lower(),
+    )
+    if (
+        not match
+        or re.search(
+            r"\b(?:not|never|without|if|example|don't|did you)\b",
+            request[: match.start()].lower(),
+        )
+        or not re.search(
+            r"\b(?:read|find|visit|research|review|access|look at|go to|go through|check out)\s+(?:\w+\s+){0,3}$",
+            request[: match.start()].lower(),
+        )
+    ):
+        return coding
+    raw = match[1]
+    count = words.get(raw, int(raw) if raw.isdigit() else 0)
+    if not count:
+        return coding
+    refs = [i for i, e in enumerate(events) if e.get("paper") and e["status"] == "ok"]
+    seen = {events[i]["paper"] for i in refs}
+    rows = [
+        dict(
+            step=f"Get information from {count} papers",
+            done=len(seen) >= count,
+            evidence=refs,
+            detail=f"Found content from {len(seen)} different papers.",
+        )
+    ]
+    summaries = re.search(r"summar(?:y|iz|is|ies)", request, re.I)
+    if summaries:
+        linked = linked_papers(answer, seen)
+        rows.append(
+            dict(
+                step="Include a linked entry for each paper",
+                done=linked >= count,
+                detail=f"Matched separate entries to {linked} of {count} requested papers. Summary quality needs review.",
+            )
+        )
+    if re.search(r"latest|recent|newest", request, re.I):
+        rows.append(
+            dict(
+                step="Find the latest relevant papers",
+                done=False,
+                review=True,
+                detail="Page access alone does not establish recency or topic relevance.",
+            )
+        )
+    if summaries:
+        rows.append(
+            dict(
+                step="Check the summaries are accurate",
+                done=False,
+                review=True,
+                detail="A person still needs to compare the summaries with the papers.",
+            )
+        )
+    return rows + coding
+
+
+def report(s, stamp, model, events, answer, request=""):
+    try:
+        stamp = (
+            datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+            .astimezone(timezone.utc)
+            .isoformat(timespec="milliseconds")
+        )
+    except ValueError:
+        stamp = datetime.fromtimestamp(s.modified, timezone.utc).isoformat(
+            timespec="milliseconds"
+        )
+    return dict(
+        agent=s.agent,
+        session=s.ref,
+        time=stamp,
+        model=safe(model),
+        events=events.copy(),
+        claims=assess(answer, events),
+        coverage="partial",
+        requested_steps=requested_steps(request, answer, events),
+    )
+
+
+def hook_directory(transcript, turn):
+    key = hashlib.sha256(
+        (str(Path(transcript).resolve()) + "\0" + turn).encode()
+    ).hexdigest()
+    return Path.home() / ".cache" / "ghost" / "hooks" / key
+
+
+def hook_code(output):
+    match = re.search(
+        r"(?m)^(?:Exit code: |Process exited with code )(-?\d+)[ \t]*$", output
+    )
+    return int(match[1]) if match else None
+
+
+def capture_hook():
+    """Accept a native post-tool hook and keep only normalized evidence."""
+    import tempfile
+
+    payload = json.loads(sys.stdin.buffer.read(2_000_000))
+    if not isinstance(payload, dict) or payload.get("hook_event_name") not in (
+        "PostToolUse",
+        "PostToolUseFailure",
+    ):
+        return 0
+    transcript, call = payload.get("transcript_path"), payload.get("tool_use_id")
+    if not all(isinstance(x, str) and x for x in (transcript, call)):
+        return 0
+    turn = payload.get("turn_id", "")
+    if not isinstance(turn, str):
+        return 0
+    name = payload.get("tool_name")
+    if name not in ("Bash", "Write", "Edit", "MultiEdit"):
+        return 0
+    args = payload.get("tool_input")
+    if not isinstance(args, dict):
+        return 0
+    raw = payload.get("tool_response")
+    output = raw.get("stdout", "") if isinstance(raw, dict) else content_text(raw)
+    if not isinstance(output, str):
+        output = ""
+    if name == "Bash":
+        code = hook_code(output) if turn else 0
+        if payload["hook_event_name"] == "PostToolUseFailure":
+            code = 1
+        row = command(args.get("command", ""), code, output, payload.get("cwd"))
+    elif not turn:
+        row = tool(name, args, payload["hook_event_name"] == "PostToolUse")
+    else:
+        return 0
+    directory = hook_directory(transcript, turn)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = hashlib.sha256(call.encode()).hexdigest()
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as stream:
+        json.dump(row, stream)
+        temporary = stream.name
+    try:
+        os.replace(temporary, directory / (key + ".json"))
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return 0
+
+
+def read_hook(file):
+    try:
+        if file.stat().st_size <= 4096:
+            row = json.loads(file.read_text())
+            if (
+                isinstance(row, dict)
+                and row.get("action")
+                in ("command", "tests", "build", "commit", "push", "install", "write")
+                and row.get("status") in ("ok", "failed", "unknown")
+            ):
+                event = {"action": row["action"], "status": row["status"]}
+                if type(row.get("passed")) is int and 0 <= row["passed"] < 100_000_000:
+                    event["passed"] = row["passed"]
+                for field in (
+                    "local_commit",
+                    "selected_tests",
+                    "test_failures",
+                    "github",
+                ):
+                    if row.get(field) is True:
+                        event[field] = True
+                return event
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def codex_hooks(source, turn):
+    try:
+        files = sorted(
+            hook_directory(source, turn).glob("*.json"), key=os.path.getmtime
+        )
+    except OSError:
+        return []
+    return [row for file in files if (row := read_hook(file)) is not None]
+
+
+def codex(s):
+    model = None
+    request = ""
+    events = []
+    pending = {}
+    fallback = []
+    seen_command = False
+    answer = ""
+    for entry in lines(s.source):
+        d = entry.get("payload") or {}
+        if not isinstance(d, dict):
+            continue
+        t = d.get("type")
+        if entry.get("type") == "turn_context":
+            model = d.get("model", model)
+        if t in ("task_started", "turn_aborted"):
+            events = []
+            pending = {}
+            fallback = []
+            seen_command = False
+            answer = ""
+            request = ""
+        elif t == "user_message" and isinstance(d.get("message"), str):
+            request = d["message"]
+        elif t == "item_completed":
+            item = d.get("item") or {}
+            if not isinstance(item, dict):
+                continue
+            k = item.get("type")
+            if k == "UserMessage":
+                request = content_text(item.get("content"))
+            elif k == "CommandExecution":
+                seen_command = True
+                events.append(
+                    command(
+                        item.get("command", []),
+                        item.get("exit_code"),
+                        item.get("aggregated_output", ""),
+                        item.get("cwd"),
+                    )
+                )
+            elif k == "Extension":
+                events.extend(web_events(item))
+            elif k == "FileChange":
+                events.append(file_change(item))
+            elif k in ("WebSearch", "McpToolCall"):
+                events.append(
+                    dict(
+                        action={
+                            "WebSearch": "search",
+                            "McpToolCall": "tool",
+                        }[k],
+                        status={"completed": "ok", "failed": "failed"}.get(
+                            item.get("status"), "unknown"
+                        ),
+                    )
+                )
+        elif t == "function_call" and d.get("name") in (
+            "exec_command",
+            "shell",
+            "shell_command",
+        ):
+            try:
+                pending[d["call_id"]] = json.loads(d["arguments"])
+            except (KeyError, ValueError, TypeError):
+                pass
+        elif t == "function_call_output" and d.get("call_id") in pending:
+            args = pending.pop(d["call_id"])
+            out = str(d.get("output", ""))
+            match = re.search(
+                r"(?m)^(?:Exit code: |Process exited with code )(-?\d+)[ \t]*$",
+                out,
+            )
+            if isinstance(args, dict):
+                fallback.append(
+                    command(
+                        args.get("cmd", args.get("command", "")),
+                        int(match[1]) if match else None,
+                        out,
+                        args.get("workdir"),
+                    )
+                )
+        elif t == "agent_message" and isinstance(d.get("message"), str):
+            answer = d["message"]
+        elif t == "task_complete":
+            text = d.get("last_agent_message") or answer
+            if isinstance(text, str) and text:
+                if not seen_command:
+                    turn = d.get("turn_id")
+                    received = (
+                        codex_hooks(s.source, turn)
+                        if isinstance(turn, str) and turn
+                        else []
+                    )
+                    events.extend(fallback or received)
+                yield report(s, entry.get("timestamp"), model, events, text, request)
+            events = []
+            fallback = []
+            pending = {}
+            seen_command = False
+            answer = ""
+            request = ""
+
+
+def claude(s):
+    request = ""
+    events = []
+    pending = {}
+    for entry in lines(s.source):
+        msg = entry.get("message") or {}
+        if not isinstance(msg, dict) or entry.get("isSidechain"):
+            continue
+        blocks = msg.get("content", [])
+        blocks = (
+            [b for b in blocks if isinstance(b, dict)]
+            if isinstance(blocks, list)
+            else []
+        )
+        if entry.get("type") == "user":
+            results = [b for b in blocks if b.get("type") == "tool_result"]
+            if not results:
+                request = content_text(msg.get("content"))
+                events = []
+                pending = {}
+            for b in results:
+                call = pending.pop(b.get("tool_use_id"), None)
+                if call:
+                    events.append(
+                        tool(
+                            call.get("name"),
+                            call.get("input") or {},
+                            not b.get("is_error"),
+                            b.get("content"),
+                        )
+                    )
+        elif entry.get("type") == "assistant":
+            for b in blocks:
+                if b.get("type") == "tool_use":
+                    pending[b.get("id")] = b
+            texts = [
+                b["text"]
+                for b in blocks
+                if b.get("type") == "text" and isinstance(b.get("text"), str)
+            ]
+            if (
+                texts
+                and pending
+                and msg.get("stop_reason") in ("end_turn", "stop_sequence")
+            ):
+                directory = hook_directory(s.source, "")
+                for key in list(pending):
+                    if isinstance(key, str):
+                        record = read_hook(
+                            directory
+                            / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+                        )
+                        if record:
+                            events.append(record)
+                            pending.pop(key)
+            if (
+                texts
+                and not pending
+                and msg.get("stop_reason") in (None, "end_turn", "stop_sequence")
+                and not entry.get("isApiErrorMessage")
+                and msg.get("model") != "<synthetic>"
+            ):
+                yield report(
+                    s,
+                    entry.get("timestamp"),
+                    msg.get("model"),
+                    events,
+                    "\n".join(texts),
+                    request,
+                )
+                request = ""
+                events = []
+
+
+def opencode(s):
+    request = ""
+    events = []
+    with db() as con:
+        rows = con.execute(
+            "select type,time_created,data from session_message where session_id=? and type in ('user','assistant') order by seq",
+            (s.key,),
+        )
+        for role, stamp, raw in rows:
+            if role == "user":
+                data = json.loads(raw or "{}")
+                request = (
+                    content_text(data.get("content")) if isinstance(data, dict) else ""
+                )
+                events = []
+                continue
+            d = json.loads(raw)
+            texts = []
+            for b in d.get("content", []):
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text":
+                    texts.append(b.get("text", ""))
+                elif b.get("type") == "tool":
+                    state = b.get("state") or {}
+                    if state.get("status") in ("completed", "error"):
+                        events.append(
+                            tool(
+                                b.get("tool"),
+                                state.get("input") or {},
+                                state["status"] == "completed",
+                                state.get("output"),
+                            )
+                        )
+            if texts and d.get("finish") == "stop" and not d.get("error"):
+                yield report(
+                    s,
+                    datetime.fromtimestamp(stamp / 1000).astimezone().isoformat(),
+                    (d.get("model") or {}).get("id"),
+                    events,
+                    "\n".join(texts),
+                    request,
+                )
+                request = ""
+                events = []
+
+
+def paired_session(s):
+    """Structured event streams, matched by tool call ID within a user turn."""
+    pending = {}
+    events = []
+    model = None
+    for row in lines(s.source):
+        data = row.get("data") if s.agent == "copilot" else row.get("message")
+        if not isinstance(data, dict):
+            continue
+        stamp = row.get("timestamp")
+        kind = row.get("type")
+        if s.agent == "copilot":
+            if kind == "session.start":
+                model = data.get("selectedModel")
+            if kind == "user.message":
+                events = []
+                pending = {}
+            if kind == "tool.execution_start" and data.get("toolCallId"):
+                pending[data["toolCallId"]] = (
+                    data.get("toolName"),
+                    data.get("arguments"),
+                )
+            if kind == "tool.execution_complete":
+                call = pending.pop(data.get("toolCallId"), None)
+                if call:
+                    out = data.get("result") or {}
+                    events.append(
+                        tool(
+                            *call,
+                            data.get("success") is True,
+                            out.get("content", "") if isinstance(out, dict) else out,
+                        )
+                    )
+            if (
+                kind == "assistant.message"
+                and not data.get("toolRequests")
+                and not pending
+                and isinstance(data.get("content"), str)
+                and data["content"].strip()
+            ):
+                yield report(
+                    s, stamp, data.get("model") or model, events, data["content"]
+                )
+                events = []
+        elif kind == "message":
+            role = data.get("role")
+            if role == "user":
+                events = []
+                pending = {}
+            if role == "toolResult":
+                call = pending.pop(data.get("toolCallId"), None)
+                if call:
+                    events.append(
+                        tool(
+                            *call,
+                            data.get("isError") is False,
+                            content_text(data.get("content")),
+                        )
+                    )
+            if role == "assistant":
+                blocks = data.get("content") or []
+                for b in blocks:
+                    if (
+                        isinstance(b, dict)
+                        and b.get("type") == "toolCall"
+                        and b.get("id")
+                    ):
+                        pending[b["id"]] = (b.get("name"), b.get("arguments"))
+                answer = content_text(blocks)
+                if data.get("stopReason") == "stop" and not pending and answer:
+                    yield report(s, stamp, data.get("model"), events, answer)
+                    events = []
+
+
+def content_text(blocks):
+    if isinstance(blocks, str):
+        return blocks
+    return (
+        "\n".join(
+            b["text"]
+            for b in blocks
+            if isinstance(b, dict)
+            and b.get("type") == "text"
+            and isinstance(b.get("text"), str)
+        )
+        if isinstance(blocks, list)
+        else ""
+    )
+
+
+def imported(path):
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(obj, dict)
+        or set(obj) - {"response", "commands", "model"}
+        or not isinstance(obj.get("response"), str)
+        or not obj["response"].strip()
+        or not isinstance(obj.get("commands"), list)
+    ):
+        raise ValueError("Expected response and commands")
+    events = []
+    for data in obj["commands"]:
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"command", "exit_code", "output"}
+            or type(data["exit_code"]) is not int
+            or not isinstance(data["command"], str)
+            or not isinstance(data["output"], str)
+        ):
+            raise ValueError("Invalid command")
+        events.append(command(data["command"], data["exit_code"], data["output"]))
+    return report(
+        Session("import", path, path.stat().st_mtime),
+        None,
+        "Imported",
+        events,
+        obj["response"],
+    )
+
+
+def turns(s):
+    if s.agent in ("copilot", "pi"):
+        return paired_session(s)
+    return {"codex": codex, "claude": claude, "opencode": opencode}[s.agent](s)
+
+
+NAMES = {
+    "codex": "Codex",
+    "claude": "Claude Code",
+    "opencode": "OpenCode",
+    "copilot": "Copilot CLI",
+    "pi": "Pi",
+    "import": "Imported",
+}
+
+
+def paint(text, tone, stream):
+    if (
+        tone
+        and stream.isatty()
+        and "NO_COLOR" not in os.environ
+        and os.environ.get("TERM") != "dumb"
+    ):
+        return f"\033[{tone}m{text}\033[0m"
+    return text
+
+
+def panel(title, lines, stream=None):
+    import textwrap
+    import unicodedata
+
+    stream = stream or sys.stdout
+    width = max(16, min(74, shutil.get_terminal_size().columns - 1))
+    inner = width - 6
+    out = []
+    border = lambda s: paint(s, "90", stream)
+
+    def row(value, tone=None):
+        for part in textwrap.wrap(value, inner, break_on_hyphens=False) or [""]:
+            # Keep a straight right edge for wide characters in model labels.
+            while part:
+                used = 0
+                for end, c in enumerate(part):
+                    size = 2 if unicodedata.east_asian_width(c) in "WF" else 1
+                    if used + size > inner:
+                        break
+                    used += size
+                else:
+                    end = len(part)
+                out.append(
+                    border("│")
+                    + "  "
+                    + paint(part[:end], tone, stream)
+                    + " " * (inner - used + 2)
+                    + border("│")
+                )
+                part = part[end:]
+
+    out.append(border("╭" + "─" * (width - 2) + "╮"))
+    row("GHOST   /   " + title, "1;36")
+    for line in lines:
+        if line is None:
+            out.append(border("├" + "─" * (width - 2) + "┤"))
+        elif isinstance(line, tuple):
+            row(*line)
+        else:
+            row(line)
+    out.append(border("╰" + "─" * (width - 2) + "╯"))
+    print("\n".join(out), file=stream, flush=True)
+
+
+VERDICT_WORDS = {
+    "Confirmed": "Checked",
+    "Contradicted": "Doesn't match",
+    "Unverified": "Can't check",
+}
+
+
+def simple_claim(claim):
+    label = claim["claim"]
+    if label.startswith("Opened ") and label.endswith(" papers"):
+        n = label.split()[1]
+        return f"The AI said it looked at {n} research papers."
+    if label == "1 tests passed":
+        return "The AI said 1 test passed."
+    if label.endswith("tests passed"):
+        return f"The AI said {label.lower()}."
+    return (
+        "The AI said it "
+        + {
+            "Tests passed": "ran tests successfully",
+            "Build succeeded": "built the project successfully",
+            "Created a commit": "saved a Git commit",
+            "Pushed changes": "sent changes to the remote repository",
+            "Pushed changes to GitHub": "pushed changes to GitHub",
+            "Installed dependencies": "installed the required packages",
+            "Changed files": "changed files",
+            "Fetched a page": "got information from a web page",
+            "Searched the web": "searched the web",
+        }.get(label, label.lower())
+        + "."
+    )
+
+
+def simple_reason(claim):
+    reason = claim["reason"]
+    paper = re.search(r"Content returned for (\d+) distinct arXiv papers", reason)
+    if paper:
+        return f"GHOST found content from {paper[1]} different papers."
+    passed = re.search(
+        r"Runner reported (\d+) passed|Recorded run reports (\d+) passed", reason
+    )
+    if passed:
+        count = int(passed[1] or passed[2])
+        return f"The test results show {count} passing {'test' if count == 1 else 'tests'}."
+    if reason == "Recorded push succeeded":
+        return "Git reported a remote branch update."
+    if reason.startswith("Recorded ") and reason.endswith(" succeeded"):
+        return "The activity log shows that step finished successfully."
+    return {
+        "No matching recorded result": "GHOST could not find evidence for this step.",
+        "Last matching tool failed": "The last attempt at this step failed.",
+        "Result unclear": "The log does not show how this step ended.",
+        "Exit code alone cannot prove tests passed": "The command ended, but no test results were found.",
+        "No reliable pass count": "The log does not show a reliable number of passing tests.",
+        "Recorded test summary includes failures": "The test results include failures.",
+        "Exact count unclear across runs": "Several test runs were recorded. Their counts cannot be compared confidently.",
+        "Multiple test runs have different counts": "The recorded test runs have different results.",
+        "File count not established": "A file change was recorded, but the number of files is unclear.",
+    }.get(reason, reason)
+
+
+def step_status(step):
+    if step["done"]:
+        return "Checked"
+    if step.get("failed"):
+        return "Attempt failed"
+    return "Needs review" if step.get("review") else "Unverified"
+
+
+def result_lines(row):
+    claims = row["claims"]
+    steps = row.get("requested_steps") or []
+    lines = []
+    for claim in claims:
+        verdict = claim["verdict"]
+        tone = {"Confirmed": "1;32", "Contradicted": "1;31", "Unverified": "1;33"}[
+            verdict
+        ]
+        lines.extend(
+            [
+                (simple_claim(claim), "1"),
+                (VERDICT_WORDS[verdict] + " — " + simple_reason(claim), tone),
+            ]
+        )
+    if steps:
+        done = sum(step["done"] for step in steps)
+        lines.append(
+            (
+                f"Your request: {done} of {len(steps)} checks complete.",
+                "1;32" if done == len(steps) else "1;33",
+            )
+        )
+        for step in steps:
+            lines.extend(
+                [
+                    (
+                        (step_status(step) + " — ") + step["step"],
+                        "32" if step["done"] else "33",
+                    ),
+                    (step["detail"], "2"),
+                ]
+            )
+    elif claims:
+        lines.append(("These results cover the statements shown above.", "2"))
+    else:
+        lines = [
+            ("No checkable statements found in this reply.", "1;33"),
+            ("Select another reply to see what GHOST could check.", "2"),
+        ]
+    return lines
+
+
+def reply_label(row):
+    paper = next((c for c in row["claims"] if c["claim"].startswith("Opened ")), None)
+    if paper:
+        return (
+            paper["claim"].replace("Opened ", "").replace(" papers", " research papers")
+        )
+    steps = [step["step"] for step in row.get("requested_steps", [])]
+    if steps == ["Run tests", "Create a Git commit", "Push changes"]:
+        return "Tests, commit, and push"
+    if steps:
+        return steps[0]
+    if row["claims"]:
+        return row["claims"][0]["claim"]
+    return "No checkable statements"
+
+
+def visible_replies(cache, show_all=False, query=""):
+    rows = (r for _, items in cache.values() for r in reversed(items))
+    return sorted(
+        (
+            r
+            for r in rows
+            if (show_all or r["claims"] or r.get("requested_steps"))
+            and query.lower() in (reply_label(r) + " " + NAMES[r["agent"]]).lower()
+        ),
+        key=lambda r: r["time"],
+        reverse=True,
+    )
+
+
+def simple_action(event):
+    if event.get("local_commit"):
+        return "The log shows a new Git commit. GHOST also found the commit in the local repository."
+    if event.get("matching_files"):
+        number = event["matching_files"]
+        return f"GHOST checked that {number} newly created file(s) still match the recorded contents."
+    if event["action"] == "push" and event["status"] == "ok":
+        return (
+            "Git reported a branch update on GitHub."
+            if event.get("github")
+            else "Git reported a remote branch update."
+        )
+    if event.get("test_failures") and "passed" not in event:
+        return "The tests ran and reported failures."
+    if event["action"] == "tests" and "passed" in event:
+        count = event["passed"]
+        noun = "test" if count == 1 else "tests"
+        return f"{count} {noun} passed." + (
+            " Some tests failed." if event.get("test_failures") else ""
+        )
+    verbs = {
+        "command": ("ran a computer command", "run a computer command"),
+        "tests": ("ran a test command", "run tests"),
+        "build": ("built the project", "build the project"),
+        "commit": ("saved a Git commit", "save a Git commit"),
+        "push": (
+            "sent changes to the remote repository",
+            "send changes to the remote repository",
+        ),
+        "install": ("installed packages", "install packages"),
+        "write": ("changed a file", "change a file"),
+        "read": ("opened a file", "open a file"),
+        "search": ("searched the web", "search the web"),
+        "fetch": (
+            ("received content from a paper", "get content from a paper")
+            if event.get("paper")
+            else ("received content from a web page", "get content from a web page")
+        ),
+        "tool": ("used a tool", "use a tool"),
+    }
+    past, verb = verbs.get(event["action"], ("performed a step", "perform a step"))
+    if event["status"] == "ok":
+        return "The AI " + past + "."
+    if event["status"] == "failed":
+        return "The AI tried to " + verb + ", but that attempt failed."
+    return "The AI tried to " + verb + ". The log does not show how it ended."
+
+
+def display(r, as_json):
+    if as_json:
+        print(json.dumps(r), flush=True)
+        return
+    stamp = datetime.fromisoformat(r["time"]).astimezone().strftime("%d %b  %H:%M")
+    panel(
+        NAMES[r["agent"]] + " · What happened?", [(stamp, "2"), None] + result_lines(r)
+    )
+
+
+def terminal_ui(args):
+    """A local, read-only session browser. Only keep summaries in memory."""
+    import curses
+    import io
+    import textwrap
+    import unicodedata
+    from contextlib import redirect_stderr
+
+    if (
+        not sys.stdin.isatty()
+        or not sys.stdout.isatty()
+        or args.json
+        or os.getenv("TERM") == "dumb"
+    ):
+        print(
+            "ghost tui requires an interactive terminal. Try ghost audit.",
+            file=sys.stderr,
+        )
+        return 2
+
+    def screen(win):
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        win.timeout(250)
+        bold = curses.A_BOLD
+        faint = curses.A_DIM
+        accent = bold
+        good = bad = maybe = bold
+        if curses.has_colors() and "NO_COLOR" not in os.environ:
+            try:
+                curses.use_default_colors()
+                for i, color in enumerate(
+                    (
+                        curses.COLOR_CYAN,
+                        curses.COLOR_GREEN,
+                        curses.COLOR_RED,
+                        curses.COLOR_YELLOW,
+                    ),
+                    1,
+                ):
+                    curses.init_pair(i, color, -1)
+                accent, good, bad, maybe = [
+                    curses.color_pair(i) | bold for i in range(1, 5)
+                ]
+            except curses.error:
+                pass
+        colors = {"Confirmed": good, "Contradicted": bad, "Unverified": maybe}
+        agent = args.agent
+        cache = {}
+        warnings = set()
+        rows = []
+        show_all = False
+        query = ""
+        searching = False
+        selected = 0
+        offset = 0
+        evidence = paused = False
+        next_poll = 0
+        dirty = True
+        while True:
+            now = time.monotonic()
+            if not paused and now >= next_poll:
+                with redirect_stderr(io.StringIO()):
+                    sessions = [
+                        s
+                        for s in discover(agent, warnings)
+                        if not args.session or s.ref == args.session
+                    ]
+                old = (
+                    (rows[selected]["session"], rows[selected]["time"])
+                    if rows and (selected or evidence or offset)
+                    else None
+                )
+                available = {}
+                errors = 0
+                for s in sessions:
+                    if s.ref in cache and cache[s.ref][0] == s.modified:
+                        available[s.ref] = cache[s.ref]
+                    else:
+                        try:
+                            available[s.ref] = (s.modified, list(turns(s)))
+                        except (
+                            OSError,
+                            sqlite3.Error,
+                            ValueError,
+                            TypeError,
+                            KeyError,
+                            AttributeError,
+                        ):
+                            errors += 1
+                cache = available
+                rows = visible_replies(cache, show_all, query)
+                selected = next(
+                    (i for i, r in enumerate(rows) if (r["session"], r["time"]) == old),
+                    0,
+                )
+                next_poll = now + 2
+                dirty = True
+            if dirty:
+                rows = visible_replies(cache, show_all, query)
+                selected = max(0, min(selected, len(rows) - 1))
+                win.erase()
+                h, w = win.getmaxyx()
+                width = min(w, 112)
+                x0 = (w - width) // 2
+
+                def put(y, x, text, style=0, limit=None):
+                    if not (0 <= y < h and 0 <= x < width):
+                        return
+                    room = min(width - x - 1, limit if limit is not None else width)
+                    data = ""
+                    for ch in text:
+                        room -= 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+                        if room < 0:
+                            break
+                        data += ch
+                    try:
+                        win.addstr(y, x0 + x, data, style)
+                    except curses.error:
+                        pass
+
+                def box(y, end, title):
+                    put(y, 0, "╭" + "─" * (width - 3) + "╮", faint)
+                    for i in range(y + 1, end):
+                        put(i, 0, "│", faint)
+                        put(i, width - 2, "│", faint)
+                    put(end, 0, "╰" + "─" * (width - 3) + "╯", faint)
+                    put(y, 2, " " + title + " ", accent, width - 6)
+
+                if w < 44 or h < 17:
+                    put(0, 0, "GHOST  /  Resize to 44 × 17", accent)
+                    put(1, 0, "Q  Quit")
+                else:
+                    small = width < 70
+                    state = "PAUSED" if paused else "LIVE"
+                    put(0, 1, "GHOST " + VERSION + " / Your AI", accent)
+                    put(0, width - 12, "● " + state, maybe if paused else good)
+                    label = "All agents" if not agent else NAMES[agent]
+                    info = (
+                        f"{label}   ·   {len(rows)} replies   ·   {len(cache)} sessions"
+                    )
+                    if small:
+                        info = f"{label}  ·  {len(rows)} replies"
+                    if warnings or errors:
+                        info = label + "   ·   Some logs unavailable"
+                    if query or searching:
+                        info = "Search: " + query + ("_" if searching else "")
+                    put(1, 1, info, maybe if warnings or errors else faint)
+                    count = min(6, max(2, h - 22))
+                    box(2, count + 3, "All replies" if show_all else "Audits")
+                    if rows:
+                        put(2, width - 19, f" {selected + 1} / {len(rows)} ", faint, 15)
+                    if not rows:
+                        put(3, 3, "No matching replies. A shows all.", faint)
+                    start = max(0, min(selected - count // 2, len(rows) - count))
+                    for j, r in enumerate(rows[start : start + count]):
+                        stamp = (
+                            datetime.fromisoformat(r["time"])
+                            .astimezone()
+                            .strftime("%H:%M")
+                        )
+                        verdicts = [q["verdict"] for q in r["claims"]]
+                        status = next(
+                            (
+                                v
+                                for v in ["Contradicted", "Unverified", "Confirmed"]
+                                if v in verdicts
+                            ),
+                            "No claims",
+                        )
+                        active = selected == start + j
+                        y = 3 + j
+                        style = curses.A_REVERSE | bold if active else 0
+                        if active:
+                            put(y, 2, " " * (width - 5), style)
+                        put(y, 2, ("› " if active else "  ") + stamp, style)
+                        topic = reply_label(r)
+                        room = width - 28
+                        if len(topic) > room:
+                            topic = topic[: room - 1] + "…"
+                        put(y, 10, topic, style, room)
+                        status_text = VERDICT_WORDS.get(status, "Not checked")
+                        if r.get("requested_steps") and any(
+                            not step["done"] for step in r["requested_steps"]
+                        ):
+                            status_text = "Needs review"
+                        put(
+                            y,
+                            width - 16,
+                            status_text,
+                            (
+                                style
+                                if active
+                                else (
+                                    maybe
+                                    if status_text == "Needs review"
+                                    else colors.get(status, faint)
+                                )
+                            ),
+                        )
+                    r = rows[selected] if rows else None
+                    y = count + 4
+                    bottom = h - 3
+                    box(
+                        y,
+                        bottom,
+                        "What the AI did" if evidence else "What GHOST checked",
+                    )
+                    body = []
+                    if not r:
+                        body = [
+                            ("Use your agent in another terminal.", 0),
+                            ("Completed replies appear here automatically.", faint),
+                        ]
+                    else:
+                        if evidence:
+                            body = [
+                                (
+                                    simple_action(e),
+                                    {"ok": good, "failed": bad}.get(e["status"], maybe),
+                                )
+                                for e in r["events"]
+                            ]
+                            if not body:
+                                body = [
+                                    (
+                                        "GHOST found no recorded activity for this reply.",
+                                        faint,
+                                    )
+                                ]
+                        else:
+                            tones = {
+                                "1": bold,
+                                "2": faint,
+                                "32": good,
+                                "31": bad,
+                                "33": maybe,
+                                "1;32": good,
+                                "1;31": bad,
+                                "1;33": maybe,
+                            }
+                            body = [
+                                (text, tones.get(tone, 0))
+                                for text, tone in result_lines(r)
+                            ]
+                    lines = [
+                        (line, style)
+                        for text, style in body
+                        for line in textwrap.wrap(text, width - 7)
+                    ]
+                    space = bottom - y - 1
+                    offset = max(0, min(offset, len(lines) - space))
+                    for i, (line, style) in enumerate(lines[offset : offset + space]):
+                        put(y + 1 + i, 3, line, style, width - 7)
+                    if len(lines) > space:
+                        put(
+                            bottom,
+                            width - 22,
+                            f" [ ]  {offset + 1}–{offset + space}/{len(lines)} ",
+                            accent,
+                            20,
+                        )
+                    put(
+                        h - 2,
+                        1,
+                        "↑↓ Reply   Enter "
+                        + ("Result" if evidence else "Details")
+                        + "   [ ] Scroll",
+                        bold,
+                    )
+                    put(
+                        h - 1,
+                        1,
+                        ("F Agent  P " if not args.session else "P ")
+                        + ("Resume" if paused else "Pause")
+                        + "  / Find  A All  Q Quit",
+                        accent,
+                    )
+                win.refresh()
+                dirty = False
+            key = win.getch()
+            if key == -1:
+                continue
+            dirty = True
+            if searching:
+                if key in (10, 13, 27):
+                    searching = False
+                elif key in (curses.KEY_BACKSPACE, 127, 8):
+                    query = query[:-1]
+                elif 32 <= key <= 126:
+                    query += chr(key)
+                selected = offset = 0
+                continue
+            if key == ord("/"):
+                searching = True
+                query = ""
+                selected = offset = 0
+                continue
+            if key in (ord("a"), ord("A")):
+                show_all = not show_all
+                selected = offset = 0
+                continue
+            if key in (ord("q"), ord("Q"), 27):
+                return 0
+            if key in (ord("p"), ord("P")):
+                paused = not paused
+                next_poll = 0
+            elif key in (ord("f"), ord("F")) and not args.session:
+                filters = (None, *AGENTS)
+                agent = filters[(filters.index(agent) + 1) % len(filters)]
+                paused = False
+                next_poll = 0
+                selected = offset = 0
+                evidence = False
+            elif key in (
+                10,
+                13,
+                curses.KEY_ENTER,
+                curses.KEY_LEFT,
+                curses.KEY_RIGHT,
+                9,
+            ):
+                evidence = not evidence
+                offset = 0
+            elif key in (ord("["), curses.KEY_PPAGE):
+                offset = max(0, offset - 1)
+            elif key in (ord("]"), curses.KEY_NPAGE):
+                offset += 1
+            elif key in (curses.KEY_DOWN, curses.KEY_UP, ord("j"), ord("k")):
+                selected = max(
+                    0,
+                    min(
+                        len(rows) - 1,
+                        selected + (1 if key in (curses.KEY_DOWN, ord("j")) else -1),
+                    ),
+                )
+                offset = 0
+
+    return curses.wrapper(screen)
+
+
+def last_tests_failed(events):
+    return next(
+        (
+            bool(e.get("test_failures"))
+            for e in reversed(events)
+            if e["action"] == "tests"
+        ),
+        False,
+    )
+
+
+def activity_rows(events):
+    papers = {}
+    for event in events:
+        text = simple_action(event)
+        if event.get("paper"):
+            number = papers.setdefault(event["paper"], len(papers) + 1)
+            text = f"Paper {number} · {text}"
+        yield dict(text=text, status=event["status"])
+
+
+def html_report(row):
+    from html import escape
+
+    claims = row["claims"]
+    events = row["events"]
+    steps = row.get("requested_steps") or []
+    task_section = ""
+    if steps:
+        completed = sum(step["done"] for step in steps)
+        task_section = (
+            f"<h2>Your request · {completed} of {len(steps)} checks complete</h2><ul>"
+        )
+        for step in steps:
+            task_section += f"<li><div><b>{escape(step['step'])}</b><p>{escape(step['detail'])}</p></div><span>{step_status(step)}</span></li>"
+        task_section += "</ul>"
+    counts = {
+        k: sum(c["verdict"] == k for c in claims)
+        for k in ("Confirmed", "Contradicted", "Unverified")
+    }
+    n = counts["Confirmed"]
+    if counts["Contradicted"]:
+        title = "Mismatch detected"
+    elif last_tests_failed(events):
+        title = "The last test run reported failures"
+    elif any(step.get("failed") for step in steps):
+        title = "A requested step failed"
+    elif counts["Unverified"] or any(not step["done"] for step in steps):
+        title = "Evidence incomplete"
+    elif steps:
+        title = "Evidence found for the steps below"
+    else:
+        title = "Claims supported" if claims else "No recognized claims"
+    if steps and not claims:
+        summary = f"GHOST could check {completed} of {len(steps)} recognized steps."
+    else:
+        summary = (
+            f"Logged evidence supports {n} of {len(claims)} recognized claims."
+            if claims
+            else "No supported claim pattern matched this reply."
+        )
+    cards = "".join(
+        f'<div class="{k}"><strong>{v}</strong>{VERDICT_WORDS[k]}</div>'
+        for k, v in counts.items()
+    )
+    items = "".join(
+        f'<li><div><b>{escape(simple_claim(c))}</b><p>{escape(simple_reason(c))}</p></div><span class="{c["verdict"]}">{VERDICT_WORDS[c["verdict"]]}</span></li>'
+        for c in claims
+    )
+    actions = "".join(
+        f"<li><div>{escape(e['text'])}</div></li>" for e in activity_rows(events)
+    )
+    origin = "USER IMPORT" if row["agent"] == "import" else "LOCAL LOG"
+    label = NAMES[row["agent"]]
+    # Shared files intentionally omit model labels, session IDs, raw text and file paths.
+    day = escape(row["time"][:10])
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>GHOST · Execution report</title><style>
+*{{box-sizing:border-box}}body{{margin:0;background:#faf9f6;color:#1d201e;font:16px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}}
+main{{width:min(840px,92%);margin:34px auto 60px}}header,li,.head{{display:flex;align-items:center;justify-content:space-between;gap:10px}}header{{padding-bottom:20px;border-bottom:1px solid #dedcd5}}
+.logo{{display:flex;gap:10px;align-items:center;font-size:25px;letter-spacing:-1px;font-weight:900}}small,em{{font:600 12px ui-monospace,monospace;letter-spacing:.05em;color:#595953}}em{{color:#903414}}h1,h2,p{{margin:0}}h1{{font-size:clamp(30px,5vw,44px);line-height:1.1;letter-spacing:-.045em;margin:12px 0}}
+h2{{font-size:20px;letter-spacing:-.03em}}p,footer{{color:#565a56;font-size:14px}}.hero{{border:1px solid #edcfb2;border-radius:21px;padding:30px;margin:26px 0;background:radial-gradient(#ea945044 1px,transparent 1px) right/9px 9px,linear-gradient(110deg,#fff8ef,#ffe1c5)}}
+.stats{{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:22px}}.stats div{{padding:14px 19px;border-radius:12px;background:#fffffff2;font-size:14px;font-weight:650}}strong{{display:block;font-size:30px;line-height:1.2;font-variant-numeric:tabular-nums}}
+.Confirmed,.ok{{color:#096445;background:#def6e8}}.Contradicted,.failed{{color:#ae301f;background:#ffe8e2}}.Unverified,.unknown{{color:#825406;background:#fff2c7}}
+ul,ol{{padding:0;background:white;border:1px solid #dedcd5;border-radius:15px;margin:12px 0 26px;overflow:hidden}}li{{padding:16px 21px;break-inside:avoid}}li+li{{border-top:1px solid #eeece7}}li small{{margin-right:12px}}li p{{margin-top:4px}}span{{padding:4px 11px;border-radius:20px;font-size:12px;font-weight:700}}footer{{border-top:1px solid #dedcd5;padding-top:18px}}
+@media(max-width:510px){{main{{margin-top:20px}}.hero{{padding:16px}}.stats{{gap:5px}}.stats div{{font-size:11px;padding:9px 4px;text-align:center}}li{{padding:13px;flex-wrap:wrap}}header{{flex-wrap:wrap}}.logo{{font-size:21px}}}}
+@media print{{body{{background:white;print-color-adjust:exact}}main{{margin:0 auto}}.hero{{break-inside:avoid}}}}
+</style></head><body><main><header><div class="logo"><svg width="31" height="32" viewBox="0 0 28 28" aria-hidden="true"><path fill="#191817" d="M9 1h10v1h3v2h2v3h2v8h2v5h-3v6h-2v1h-4v-2h-3v2h-5v-2H8v2H3v-2H2v-6H0v-5h2V7h2V4h2V2h3Z"/><path fill="white" d="M7 9h3v5H7zm8 0h3v5h-3zM11 15h3v2h-3z"/></svg>GHOST</div><small>EXECUTION REPORT · {day}</small></header>
+<section class="hero"><em>{origin} / {label.upper()}</em><h1>{title}</h1>
+<p>{summary}</p>
+{f'<div class="stats">{cards}</div>' if claims else ''}</section>
+{task_section}<div class="head"><h2>Claim breakdown</h2><small>PARTIAL LOG</small></div>
+<ul>{items or "<li>Nothing to score.</li>"}</ul>
+<div class="head"><h2>Action log</h2><small>{len(events)} RECORDED</small></div>
+<ol>{actions or "<li>No recorded actions.</li>"}</ol>
+<footer>GHOST {VERSION} · Generated offline. This summary checks recorded actions only. Logs can be incomplete or edited. A supported claim does not establish task completion or quality.</footer>
+</main></body></html>"""
+
+
+def export(row, path):
+    target = path or Path(datetime.now().strftime("ghost-%Y%m%d-%H%M%S-%f.html"))
+    if target.suffix.lower() != ".html":
+        print("Choose an .html output path.", file=sys.stderr)
+        return 2
+    body = html_report(row)
+    try:
+        with open(
+            target,
+            "x",
+            encoding="utf-8",
+            opener=lambda path, flags: os.open(path, flags, 0o600),
+        ) as f:
+            f.write(body)
+    except FileExistsError:
+        print("File already exists. Use a new --output path.", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print("Cannot save report.", exc.strerror, file=sys.stderr)
+        return 1
+    print("Saved", target.resolve().as_uri())
+    return 0
+
+
+def claim_evidence(claim, events):
+    label = claim["claim"]
+    if label == "Pushed changes to GitHub":
+        return [i for i, e in enumerate(events) if e["action"] == "push"]
+    if label.startswith("Opened "):
+        return [i for i, e in enumerate(events) if e.get("paper")]
+    kind = (
+        "tests"
+        if label.endswith("tests passed")
+        else next((k for k, name, _ in CLAIMS if name == label), None)
+    )
+    return [i for i, e in enumerate(events) if e["action"] == kind]
+
+
+class LocalAudits:
+    """Cache parsed local records for the browser without writing user data."""
+
+    def __init__(self, args):
+        import threading
+
+        self.args = args
+        self.lock = threading.Lock()
+        self.cache = {}
+        self.warnings = set()
+        self.updated = 0
+        self.data = None
+        self.reports = {}
+
+    def snapshot(self):
+        import io
+        from contextlib import redirect_stderr
+
+        with self.lock:
+            if self.data is not None and time.monotonic() - self.updated < 2:
+                return self.data
+            with redirect_stderr(io.StringIO()):
+                sessions = [
+                    s
+                    for s in discover(self.args.agent, self.warnings)
+                    if not self.args.session or s.ref == self.args.session
+                ]
+            available = {}
+            unavailable = []
+            for s in sessions:
+                if s.ref in self.cache and self.cache[s.ref][0] == s.modified:
+                    available[s.ref] = self.cache[s.ref]
+                    continue
+                try:
+                    items = list(turns(s))
+                    for number, item in enumerate(items):
+                        item["index"] = number
+                    available[s.ref] = (s.modified, items)
+                except (
+                    OSError,
+                    sqlite3.Error,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    AttributeError,
+                ):
+                    unavailable.append(NAMES[s.agent])
+                    if s.ref in self.cache:
+                        available[s.ref] = self.cache[s.ref]
+            self.cache = available
+            rows = visible_replies(self.cache, True)
+            output = []
+            self.reports = {}
+            for row in rows:
+                key = hashlib.sha256(
+                    (row["agent"] + row["session"] + str(row["index"])).encode()
+                ).hexdigest()[:24]
+                self.reports[key] = row
+                steps = row.get("requested_steps") or []
+                if steps:
+                    goals = [
+                        s["step"]
+                        for s in steps
+                        if s["step"] != "Check the summaries are accurate"
+                    ]
+                    goal = ", ".join(goals)
+                    paper = re.search(r"(\d+) papers", goals[0])
+                    if paper:
+                        newest = any("latest" in goal for goal in goals)
+                        goal = f"Find {paper[1]} {'of the latest ' if newest else ''}research papers"
+                        if any("linked entry" in goal for goal in goals):
+                            goal += " and summarize each one"
+                        goal += "."
+                        extra = [
+                            x["step"]
+                            for x in steps
+                            if "paper" not in x["step"]
+                            and x["step"] != "Check the summaries are accurate"
+                        ]
+                        if extra:
+                            goal += " " + ", ".join(extra) + "."
+                else:
+                    goal = reply_label(row)
+                output.append(
+                    dict(
+                        id=key,
+                        test_failures=last_tests_failed(row["events"]),
+                        agent=row["agent"],
+                        agent_name=NAMES[row["agent"]],
+                        time=row["time"],
+                        label=reply_label(row),
+                        goal=goal,
+                        goal_source=(
+                            "Recognized parts of your request"
+                            if steps
+                            else "From the agent’s response"
+                        ),
+                        claims=[
+                            dict(
+                                said=simple_claim(c),
+                                found=simple_reason(c),
+                                status=c["verdict"],
+                                evidence=claim_evidence(c, row["events"]),
+                            )
+                            for c in row["claims"]
+                        ],
+                        steps=steps,
+                        activity=list(activity_rows(row["events"])),
+                        has_checks=bool(row["claims"] or steps),
+                    )
+                )
+            if "db" in self.warnings:
+                unavailable.append("OpenCode")
+            self.data = dict(
+                version=VERSION,
+                updated=datetime.now(timezone.utc).isoformat(),
+                agents=[
+                    dict(
+                        id=a,
+                        name=NAMES[a],
+                        sessions=sum(s.agent == a for s in sessions),
+                    )
+                    for a in AGENTS
+                ],
+                audits=output,
+                unavailable=sorted(set(unavailable)),
+            )
+            self.updated = time.monotonic()
+            return self.data
+
+
+def browser_ui(args):
+    import secrets
+    import webbrowser
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlsplit, parse_qs
+
+    template = Path(__file__).with_name("ghost_web.html")
+    try:
+        page = template.read_text(encoding="utf-8")
+    except OSError:
+        print(
+            "Dashboard file missing. Reinstall GHOST or run ghost tui.", file=sys.stderr
+        )
+        return 1
+    token = secrets.token_urlsafe(32)
+    page = page.replace("__GHOST_KEY__", token).encode()
+    audits = LocalAudits(args)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def respond(
+            self, code, body, kind="application/json; charset=utf-8", download=False
+        ):
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'",
+            )
+            if download:
+                self.send_header(
+                    "Content-Disposition", 'attachment; filename="ghost-report.html"'
+                )
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+                self.respond(403, b"{}")
+                return
+            route = urlsplit(self.path)
+            if route.path == "/":
+                self.respond(200, page, "text/html; charset=utf-8")
+                return
+            if route.path == "/favicon.ico":
+                self.respond(204, b"")
+                return
+            if self.headers.get("X-Ghost-Key") != token:
+                self.respond(403, b"{}")
+                return
+            if route.path == "/api/state":
+                try:
+                    data = audits.snapshot()
+                except Exception:
+                    self.respond(
+                        503,
+                        b'{"error":"Local logs are temporarily unavailable. Please retry."}',
+                    )
+                    return
+                self.respond(200, json.dumps(data).encode())
+                return
+            if route.path == "/api/report":
+                key = parse_qs(route.query).get("id", [""])[0]
+                with audits.lock:
+                    row = audits.reports.get(key)
+                if row is None:
+                    self.respond(404, b"{}")
+                    return
+                self.respond(
+                    200, html_report(row).encode(), "text/html; charset=utf-8", True
+                )
+                return
+            self.respond(404, b"{}")
+
+    class LoopbackServer(ThreadingHTTPServer):
+        def server_bind(self):
+            from socketserver import TCPServer
+
+            TCPServer.server_bind(self)
+            self.server_name = "localhost"
+            self.server_port = self.server_address[1]
+
+    try:
+        server = LoopbackServer(("127.0.0.1", args.port), Handler)
+    except OSError as exc:
+        print(f"Cannot start dashboard: {exc.strerror}", file=sys.stderr)
+        return 1
+    server.daemon_threads = True
+    url = f"http://127.0.0.1:{server.server_port}"
+    print(f"GHOST dashboard: {url}", flush=True)
+    print("Keep this terminal open. Ctrl+C stops GHOST.", flush=True)
+    if not args.no_browser:
+        import threading
+
+        threading.Thread(target=lambda: webbrowser.open(url), daemon=True).start()
+    try:
+        server.serve_forever(poll_interval=0.25)
+    finally:
+        server.server_close()
+    return 0
+
+
+def main():
+    if sys.argv[1:] == ["hook"]:
+        try:
+            return capture_hook()
+        except (OSError, ValueError, TypeError, RecursionError):
+            # Recording evidence must never interrupt the agent.
+            return 0
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Run ghost watch in another terminal before using your agent. No account, browser or server required.",
+    )
+    p.add_argument(
+        "mode",
+        nargs="?",
+        choices=[
+            "status",
+            "sessions",
+            "audit",
+            "watch",
+            "ui",
+            "tui",
+            "report",
+        ],
+        default=None,
+        help="ui opens the browser dashboard, tui opens the terminal monitor, audit checks a reply, report exports HTML",
+    )
+    p.add_argument("--agent", choices=AGENTS)
+    p.add_argument("--session", help="Local session reference from ghost sessions")
+    p.add_argument("--json", action="store_true", help="Print one JSON object per line")
+    p.add_argument("--limit", type=int, default=10, help="Sessions to list")
+    p.add_argument(
+        "--all-turns",
+        action="store_true",
+        help="Show all completed turns of the selected session",
+    )
+    p.add_argument("--version", action="version", version="GHOST " + VERSION)
+    p.add_argument(
+        "--input", type=Path, help="Audit a local command transcript JSON file"
+    )
+    p.add_argument("--output", "-o", type=Path, help="New .html file for report")
+    p.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Start dashboard without opening a browser",
+    )
+    p.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Local dashboard port (default: choose an available port)",
+    )
+    args = p.parse_args()
+    if args.mode is None:
+        args.mode = "audit" if args.json or args.input or args.all_turns else "ui"
+    if not 0 <= args.port <= 65535:
+        p.error("--port must be between 0 and 65535")
+    if args.mode != "ui" and (args.no_browser or args.port):
+        p.error("--port and --no-browser require ui")
+    if args.mode == "ui" and (args.json or args.input or args.output or args.all_turns):
+        p.error("Choose audit or report for these options")
+    if args.output and args.mode != "report":
+        p.error("--output requires report")
+    if args.mode == "report" and (args.json or args.all_turns):
+        p.error("report exports one reply as HTML")
+    if args.input and (args.session or args.agent or args.all_turns):
+        p.error("Choose one evidence source")
+    if args.input:
+        if args.mode not in ("report", "audit"):
+            p.error("--input requires report or audit")
+        try:
+            row = imported(args.input)
+        except (OSError, ValueError, TypeError, RecursionError):
+            print(
+                "Invalid command transcript. Check response, commands and exit codes.",
+                file=sys.stderr,
+            )
+            return 2
+        if args.mode == "report":
+            return export(row, args.output)
+        display(row, args.json)
+        return 0
+    if args.mode == "ui":
+        return browser_ui(args)
+    if args.mode == "tui":
+        return terminal_ui(args)
+    if args.mode == "status":
+        sessions = discover(args.agent)
+        lines = []
+        for name in AGENTS:
+            if args.agent and args.agent != name:
+                continue
+            n = sum(s.agent == name for s in sessions)
+            installed = bool(shutil.which(name))
+            if args.json:
+                print(json.dumps(dict(agent=name, installed=installed, sessions=n)))
+            else:
+                lines.append(
+                    f"{NAMES[name]:14} {'Installed' if installed else 'Not on PATH':15} {n} local sessions"
+                )
+        if not args.json:
+            panel(
+                "Agent status",
+                lines + [None, ("ghost ui   ·   ghost watch   ·   ghost audit", "2")],
+            )
+        return 0
+    seen = {}
+    warnings = set() if args.mode == "watch" else None
+    if args.mode == "watch":
+        names = sorted({s.agent for s in discover(args.agent, warnings)})
+        sources = ", ".join(NAMES[n] for n in names) or "No session logs yet"
+        if sys.stderr.isatty() and not args.json:
+            panel(
+                "Live monitor",
+                [
+                    sources,
+                    None,
+                    ("Watching for completed replies", "32"),
+                    "Local logs only  ·  Ctrl+C to stop",
+                ],
+                sys.stderr,
+            )
+        else:
+            print("Local sessions found: " + sources, file=sys.stderr)
+            print(
+                "GHOST watching for newly completed local turns. Ctrl+C stops.",
+                file=sys.stderr,
+                flush=True,
+            )
+    first = True
+    while True:
+        sessions = [
+            s
+            for s in discover(args.agent, warnings)
+            if not args.session or s.ref == args.session
+        ]
+        if args.session and not sessions and warnings and "db" in warnings:
+            time.sleep(2)
+            continue
+        if args.session and not sessions:
+            print("Unknown session. Run ghost sessions.", file=sys.stderr)
+            return 1
+        if args.mode == "sessions":
+            lines = []
+            for s in sessions[: max(1, args.limit)]:
+                stamp = (
+                    datetime.fromtimestamp(s.modified)
+                    .astimezone()
+                    .isoformat(timespec="seconds")
+                )
+                if args.json:
+                    print(
+                        json.dumps(dict(agent=s.agent, session=s.ref, modified=stamp))
+                    )
+                else:
+                    lines.append(
+                        f"{s.ref}   {NAMES[s.agent]:14}  {stamp[:16].replace('T', ' ')}"
+                    )
+            if not args.json:
+                panel(
+                    "Recent sessions",
+                    (lines or ["No sessions found"])
+                    + [None, "ghost audit --session ID --all-turns"],
+                )
+            return 0
+        latest = None
+        for s in sessions:
+            if (
+                latest
+                and s.modified < datetime.fromisoformat(latest["time"]).timestamp() - 2
+            ):
+                continue
+            if seen.get(s.ref, (None,))[0] == s.modified:
+                continue
+            try:
+                rows = list(turns(s))
+            except (
+                OSError,
+                sqlite3.Error,
+                ValueError,
+                TypeError,
+                KeyError,
+                AttributeError,
+            ):
+                if warnings is None or s.ref not in warnings:
+                    print(f"Cannot parse {s.agent} session {s.ref}.", file=sys.stderr)
+                if warnings is not None:
+                    warnings.add(s.ref)
+                continue
+            if warnings is not None:
+                warnings.discard(s.ref)
+            if args.mode == "watch":
+                if not first:
+                    for r in rows[seen.get(s.ref, (0, 0))[1] :]:
+                        display(r, args.json)
+                seen[s.ref] = (s.modified, len(rows))
+            elif rows:
+                if args.all_turns:
+                    for r in rows:
+                        display(r, args.json)
+                    return 0
+                if latest is None or rows[-1]["time"] > latest["time"]:
+                    latest = rows[-1]
+        if args.mode != "watch":
+            if latest:
+                if args.mode == "report":
+                    return export(latest, args.output)
+                display(latest, args.json)
+                if not args.json:
+                    print("ghost ui  ·  Browse replies and inspect actions")
+                return 0
+            print(
+                "No completed turns available. Try ghost status or ghost watch.",
+                file=sys.stderr,
+            )
+            return 1
+        if first and (not sys.stderr.isatty() or args.json):
+            print("Ready. Waiting for agent replies.", file=sys.stderr, flush=True)
+        first = False
+        time.sleep(2)
+
+
+def cli():
+    try:
+        return main()
+    except KeyboardInterrupt:
+        return 0
+    except BrokenPipeError:
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

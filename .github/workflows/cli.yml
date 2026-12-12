@@ -1,0 +1,25 @@
+name: GHOST release checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  cli:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        python: ["3.10", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest test_terminal
+      - run: python -m pip install build twine
+      - run: python -m build && python -m twine check --strict dist/*
+      - run: |
+          python -m pip install --no-index dist/*.whl
+          cd "$RUNNER_TEMP"
+          ghost --version
+          ghost status
+          ghost --help
