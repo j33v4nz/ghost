@@ -2251,7 +2251,7 @@ def main():
             return 0
     p = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Run ghost watch in another terminal before using your agent. No account, browser or server required.",
+        epilog="Run ghost with no arguments to open the local dashboard. Use ghost watch for live terminal output.",
     )
     p.add_argument(
         "mode",
@@ -2271,7 +2271,7 @@ def main():
     p.add_argument("--agent", choices=AGENTS)
     p.add_argument("--session", help="Local session reference from ghost sessions")
     p.add_argument("--json", action="store_true", help="Print one JSON object per line")
-    p.add_argument("--limit", type=int, default=10, help="Sessions to list")
+    p.add_argument("--limit", type=int, help="Sessions to list (default: 10)")
     p.add_argument(
         "--all-turns",
         action="store_true",
@@ -2290,22 +2290,31 @@ def main():
     p.add_argument(
         "--port",
         type=int,
-        default=0,
         help="Local dashboard port (default: choose an available port)",
     )
     args = p.parse_args()
     if args.mode is None:
         args.mode = "audit" if args.json or args.input or args.all_turns else "ui"
-    if not 0 <= args.port <= 65535:
+    if args.port is not None and not 0 <= args.port <= 65535:
         p.error("--port must be between 0 and 65535")
-    if args.mode != "ui" and (args.no_browser or args.port):
+    if args.mode != "ui" and (args.no_browser or args.port is not None):
         p.error("--port and --no-browser require ui")
-    if args.mode == "ui" and (args.json or args.input or args.output or args.all_turns):
-        p.error("Choose audit or report for these options")
+    if args.limit is not None:
+        if args.mode != "sessions":
+            p.error("--limit requires sessions")
+        if args.limit < 1:
+            p.error("--limit must be positive")
+    if args.session is not None:
+        if args.mode == "status":
+            p.error("status does not accept --session")
+        if not args.session.strip():
+            p.error("--session requires a session reference")
+    if args.all_turns and args.mode != "audit":
+        p.error("--all-turns requires audit")
+    if args.json and args.mode in ("ui", "tui", "report"):
+        p.error("--json requires audit, watch, sessions or status")
     if args.output and args.mode != "report":
         p.error("--output requires report")
-    if args.mode == "report" and (args.json or args.all_turns):
-        p.error("report exports one reply as HTML")
     if args.input and (args.session or args.agent or args.all_turns):
         p.error("Choose one evidence source")
     if args.input:
@@ -2324,6 +2333,7 @@ def main():
         display(row, args.json)
         return 0
     if args.mode == "ui":
+        args.port = args.port or 0
         return browser_ui(args)
     if args.mode == "tui":
         return terminal_ui(args)
@@ -2385,7 +2395,7 @@ def main():
             return 1
         if args.mode == "sessions":
             lines = []
-            for s in sessions[: max(1, args.limit)]:
+            for s in sessions[: args.limit or 10]:
                 stamp = (
                     datetime.fromtimestamp(s.modified)
                     .astimezone()

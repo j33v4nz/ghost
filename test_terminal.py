@@ -61,6 +61,32 @@ class Terminal(unittest.TestCase):
             for row in rows:
                 print(json.dumps(row), file=f)
 
+    def test_invalid_options_fail_before_reading_sessions(self):
+        for mode, option, *values in [
+            ("audit", "--port", "0"),
+            ("audit", "--limit", "2"),
+            ("sessions", "--limit", "0"),
+            ("sessions", "--limit", "-1"),
+            ("status", "--session", "abc"),
+            ("audit", "--session", ""),
+            ("watch", "--all-turns"),
+            ("tui", "--json"),
+        ]:
+            with self.subTest(mode=mode, option=option, values=values):
+                result = subprocess.run(
+                    [str(ROOT / "ghost"), mode, option, *values],
+                    env=self.env, capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(option, result.stderr.splitlines()[-1])
+                self.assertFalse(result.stdout)
+
+    def test_sessions_limit(self):
+        for i in range(12):
+            self.codex.with_name(f"{i}.jsonl").touch()
+        self.assertEqual(len(self.cli("sessions")), 10)
+        self.assertEqual(len(self.cli("sessions", "--limit", "3")), 3)
+
     def test_help_flag_scope(self):
         self.append(
             self.codex,
@@ -1063,7 +1089,7 @@ assert not warnings
 
         self.append(self.codex, shell("pytest", "3 passed"), finish("3 tests passed."))
         with subprocess.Popen(
-            [str(ROOT / "ghost"), "--no-browser"],
+            [str(ROOT / "ghost"), "--no-browser", "--port", "0"],
             env=self.env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1074,6 +1100,9 @@ assert not warnings
                     poll.register(proc.stdout, selectors.EVENT_READ)
                     self.assertTrue(poll.select(5), "Dashboard did not start")
                 url = proc.stdout.readline().strip().split(" ")[-1]
+                if not url:
+                    proc.wait(timeout=5)
+                    self.fail(f"Dashboard exited early: {proc.stderr.read()}")
                 with urllib.request.urlopen(url, timeout=5) as response:
                     page = response.read().decode()
                     self.assertIn(
